@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Optional
 
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
@@ -93,7 +92,7 @@ def _migrate_legacy_token() -> None:
         legacy.rename(new_path)
 
 
-def _load_existing_token() -> Optional[Credentials]:
+def _load_existing_token() -> Credentials | None:
     """Load credentials from the token file if it exists."""
     token_path = _get_token_file_path()
     if not token_path.exists():

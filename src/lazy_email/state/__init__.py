@@ -8,7 +8,6 @@ import json
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
 
 from pydantic import BaseModel, Field
 
@@ -30,9 +29,9 @@ class ProcessingState(BaseModel):
     """
 
     processed_ids: set[str] = Field(default_factory=set)
-    last_processed_id: Optional[str] = None
-    last_run: Optional[str] = None
-    since_date: Optional[str] = None
+    last_processed_id: str | None = None
+    last_run: str | None = None
+    since_date: str | None = None
     total_processed: int = 0
     total_written: int = 0
 
@@ -58,7 +57,7 @@ class StateManager:
 
     def __init__(
         self,
-        state_file: Optional[Path] = None,
+        state_file: Path | None = None,
         save_interval: int = 10,
     ) -> None:
         """Initialize the state manager.
@@ -84,7 +83,7 @@ class StateManager:
             return False
 
         try:
-            with open(self.state_file, "r") as f:
+            with open(self.state_file) as f:
                 data = json.load(f)
 
             # Convert processed_ids list back to set

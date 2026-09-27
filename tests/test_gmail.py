@@ -18,10 +18,6 @@ from lazy_email.gmail.client import (
 from lazy_email.models.email import EmailMessage
 
 if TYPE_CHECKING:
-    from _pytest.capture import CaptureFixture
-    from _pytest.fixtures import FixtureRequest
-    from _pytest.logging import LogCaptureFixture
-    from _pytest.monkeypatch import MonkeyPatch
     from pytest_mock.plugin import MockerFixture
 
 
@@ -218,7 +214,7 @@ class TestGmailClient:
         assert isinstance(email, EmailMessage)
         assert email.content == "This is plain text content."
 
-    def test_fetch_messages_empty_inbox(self, mocker: "MockerFixture") -> None:
+    def test_fetch_messages_empty_inbox(self) -> None:
         """Test fetching messages when inbox is empty."""
         mock_service = Mock()
         mock_service.users().messages().list().execute.return_value = {"messages": []}
@@ -264,7 +260,7 @@ class TestGmailClient:
         assert isinstance(email, EmailMessage)
         assert email.message_id == "abc123def456"
 
-    def test_list_messages_rate_limit_error(self, mocker: "MockerFixture") -> None:
+    def test_list_messages_rate_limit_error(self) -> None:
         """Test rate limit handling in list messages."""
         mock_service = Mock()
 

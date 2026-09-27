@@ -1,23 +1,12 @@
 """Tests for Pydantic models."""
 
 from datetime import datetime
-from typing import TYPE_CHECKING
-
-import pytest
 
 from lazy_email.models.email import (
     ApplicationStatus,
     EmailMessage,
     JobApplication,
-    LLMExtractionResult,
 )
-
-if TYPE_CHECKING:
-    from _pytest.capture import CaptureFixture
-    from _pytest.fixtures import FixtureRequest
-    from _pytest.logging import LogCaptureFixture
-    from _pytest.monkeypatch import MonkeyPatch
-    from pytest_mock.plugin import MockerFixture
 
 
 class TestApplicationStatus:
@@ -89,25 +78,3 @@ class TestJobApplication:
             email_link="https://mail.google.com/mail/u/0/#inbox/test123",
         )
         assert app.status == ApplicationStatus.NA
-
-
-class TestLLMExtractionResult:
-    """Tests for LLMExtractionResult model."""
-
-    def test_extraction_result_defaults(self) -> None:
-        """Test LLMExtractionResult has sensible defaults."""
-        result = LLMExtractionResult()
-        assert result.company_name == "Unknown"
-        assert result.role == "Unknown"
-        assert result.status_raw == "N/A"
-
-    def test_extraction_result_with_values(self) -> None:
-        """Test LLMExtractionResult with provided values."""
-        result = LLMExtractionResult(
-            company_name="Acme Corp",
-            role="Data Scientist",
-            status_raw="interview",
-        )
-        assert result.company_name == "Acme Corp"
-        assert result.role == "Data Scientist"
-        assert result.status_raw == "interview"

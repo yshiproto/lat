@@ -6,11 +6,7 @@ from typing import TYPE_CHECKING
 from lazy_email.config import Settings
 
 if TYPE_CHECKING:
-    from _pytest.capture import CaptureFixture
-    from _pytest.fixtures import FixtureRequest
-    from _pytest.logging import LogCaptureFixture
     from _pytest.monkeypatch import MonkeyPatch
-    from pytest_mock.plugin import MockerFixture
 
 
 def test_settings_from_env(monkeypatch: "MonkeyPatch") -> None:
@@ -25,6 +21,7 @@ def test_settings_from_env(monkeypatch: "MonkeyPatch") -> None:
     monkeypatch.setenv("STATE_FILE_PATH", "custom_state.json")
     monkeypatch.setenv("CREDENTIALS_PATH", "custom_credentials.json")
     monkeypatch.setenv("TOKEN_PATH", "custom_token.json")
+    monkeypatch.setenv("APPLICATION_DB_PATH", "custom_applications.sqlite")
 
     settings = Settings.from_env()
 
@@ -38,6 +35,7 @@ def test_settings_from_env(monkeypatch: "MonkeyPatch") -> None:
     assert settings.state_file_path == Path("custom_state.json")
     assert settings.credentials_path == Path("custom_credentials.json")
     assert settings.token_path == Path("custom_token.json")
+    assert settings.application_db_path == Path("custom_applications.sqlite")
 
 
 def test_settings_defaults_when_env_missing(monkeypatch: "MonkeyPatch") -> None:
@@ -53,6 +51,7 @@ def test_settings_defaults_when_env_missing(monkeypatch: "MonkeyPatch") -> None:
         "STATE_FILE_PATH",
         "CREDENTIALS_PATH",
         "TOKEN_PATH",
+        "APPLICATION_DB_PATH",
     ]:
         monkeypatch.delenv(key, raising=False)
 
@@ -67,5 +66,17 @@ def test_settings_defaults_when_env_missing(monkeypatch: "MonkeyPatch") -> None:
     assert settings.sheets_batch_size == 50
     assert settings.state_file_path == Path("processing_state.json")
     assert settings.credentials_path == Path("credentials.json")
+    assert settings.application_db_path == Path("applications.sqlite")
     from platformdirs import user_config_dir
     assert settings.token_path == Path(user_config_dir("lazy-email")) / "token.json"
+
+
+def test_settings_empty_application_db_path_falls_back_to_default(
+    monkeypatch: "MonkeyPatch",
+) -> None:
+    """A set-but-empty APPLICATION_DB_PATH must not resolve to Path('.')."""
+    monkeypatch.setenv("APPLICATION_DB_PATH", "")
+
+    settings = Settings.from_env()
+
+    assert settings.application_db_path == Path("applications.sqlite")

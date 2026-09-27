@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import subprocess
-import sys
-from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock
 
 import pytest
 
@@ -35,7 +33,7 @@ def mock_gmail_service() -> Mock:
 
 
 class TestCheckOllamaRunning:
-    def test_returns_true_when_ollama_responds(self, mocker: "MockerFixture") -> None:
+    def test_returns_true_when_ollama_responds(self, mocker: MockerFixture) -> None:
         mock_resp = Mock()
         mock_resp.status = 200
         mock_cm = Mock()
@@ -47,7 +45,7 @@ class TestCheckOllamaRunning:
 
         assert _check_ollama_running() is True
 
-    def test_returns_false_on_connection_error(self, mocker: "MockerFixture") -> None:
+    def test_returns_false_on_connection_error(self, mocker: MockerFixture) -> None:
         import urllib.error
 
         mocker.patch("urllib.request.urlopen", side_effect=urllib.error.URLError("refused"))
@@ -56,7 +54,7 @@ class TestCheckOllamaRunning:
 
         assert _check_ollama_running() is False
 
-    def test_returns_false_on_timeout(self, mocker: "MockerFixture") -> None:
+    def test_returns_false_on_timeout(self, mocker: MockerFixture) -> None:
         mocker.patch("urllib.request.urlopen", side_effect=TimeoutError())
 
         from lazy_email.setup_wizard import _check_ollama_running
@@ -70,7 +68,7 @@ class TestCheckOllamaRunning:
 
 
 class TestStartOllama:
-    def test_returns_true_when_ollama_starts(self, mocker: "MockerFixture") -> None:
+    def test_returns_true_when_ollama_starts(self, mocker: MockerFixture) -> None:
         mocker.patch("subprocess.Popen")
         mocker.patch("time.sleep")
         mocker.patch("lazy_email.setup_wizard._check_ollama_running", return_value=True)
@@ -79,14 +77,14 @@ class TestStartOllama:
 
         assert _start_ollama() is True
 
-    def test_returns_false_when_ollama_not_found(self, mocker: "MockerFixture") -> None:
+    def test_returns_false_when_ollama_not_found(self, mocker: MockerFixture) -> None:
         mocker.patch("subprocess.Popen", side_effect=FileNotFoundError())
 
         from lazy_email.setup_wizard import _start_ollama
 
         assert _start_ollama() is False
 
-    def test_returns_false_when_ollama_never_starts(self, mocker: "MockerFixture") -> None:
+    def test_returns_false_when_ollama_never_starts(self, mocker: MockerFixture) -> None:
         mocker.patch("subprocess.Popen")
         mocker.patch("time.sleep")
         mocker.patch("lazy_email.setup_wizard._check_ollama_running", return_value=False)
@@ -104,9 +102,9 @@ class TestStartOllama:
 class TestCheckGoogleAuth:
     def test_already_authenticated(
         self,
-        mocker: "MockerFixture",
+        mocker: MockerFixture,
         mock_gmail_service: Mock,
-        capsys: "CaptureFixture",
+        capsys: CaptureFixture,
     ) -> None:
         mocker.patch("lazy_email.setup_wizard.get_credentials")
         mocker.patch("lazy_email.setup_wizard.get_gmail_service", return_value=mock_gmail_service)
@@ -120,9 +118,8 @@ class TestCheckGoogleAuth:
 
     def test_auth_error_then_login_succeeds(
         self,
-        mocker: "MockerFixture",
+        mocker: MockerFixture,
         mock_gmail_service: Mock,
-        capsys: "CaptureFixture",
     ) -> None:
         from lazy_email.auth.google_auth import AuthenticationError
 
@@ -143,8 +140,7 @@ class TestCheckGoogleAuth:
 
     def test_auth_failure_returns_false(
         self,
-        mocker: "MockerFixture",
-        capsys: "CaptureFixture",
+        mocker: MockerFixture,
     ) -> None:
         from lazy_email.auth.google_auth import AuthenticationError
 
@@ -174,8 +170,8 @@ class TestCheckGoogleAuth:
 class TestCheckSpreadsheet:
     def test_already_configured(
         self,
-        mocker: "MockerFixture",
-        capsys: "CaptureFixture",
+        mocker: MockerFixture,
+        capsys: CaptureFixture,
     ) -> None:
         settings = Mock()
         settings.spreadsheet_id = "existing_id"
@@ -190,8 +186,7 @@ class TestCheckSpreadsheet:
 
     def test_user_enters_url(
         self,
-        mocker: "MockerFixture",
-        capsys: "CaptureFixture",
+        mocker: MockerFixture,
     ) -> None:
         settings = Mock()
         settings.spreadsheet_id = None
@@ -211,8 +206,8 @@ class TestCheckSpreadsheet:
 
     def test_user_skips_entry(
         self,
-        mocker: "MockerFixture",
-        capsys: "CaptureFixture",
+        mocker: MockerFixture,
+        capsys: CaptureFixture,
     ) -> None:
         settings = Mock()
         settings.spreadsheet_id = None
@@ -229,7 +224,7 @@ class TestCheckSpreadsheet:
 
     def test_invalid_url_returns_false(
         self,
-        mocker: "MockerFixture",
+        mocker: MockerFixture,
     ) -> None:
         settings = Mock()
         settings.spreadsheet_id = None
@@ -254,8 +249,8 @@ class TestCheckSpreadsheet:
 class TestCheckOllama:
     def test_already_running(
         self,
-        mocker: "MockerFixture",
-        capsys: "CaptureFixture",
+        mocker: MockerFixture,
+        capsys: CaptureFixture,
     ) -> None:
         mocker.patch("lazy_email.setup_wizard._check_ollama_running", return_value=True)
 
@@ -268,8 +263,7 @@ class TestCheckOllama:
 
     def test_installed_but_not_running_user_starts(
         self,
-        mocker: "MockerFixture",
-        capsys: "CaptureFixture",
+        mocker: MockerFixture,
     ) -> None:
         mocker.patch("lazy_email.setup_wizard._check_ollama_running", return_value=False)
         mocker.patch("shutil.which", return_value="/usr/local/bin/ollama")
@@ -284,7 +278,7 @@ class TestCheckOllama:
 
     def test_installed_but_not_running_user_declines(
         self,
-        mocker: "MockerFixture",
+        mocker: MockerFixture,
     ) -> None:
         mocker.patch("lazy_email.setup_wizard._check_ollama_running", return_value=False)
         mocker.patch("shutil.which", return_value="/usr/local/bin/ollama")
@@ -298,8 +292,7 @@ class TestCheckOllama:
 
     def test_not_installed_returns_false(
         self,
-        mocker: "MockerFixture",
-        capsys: "CaptureFixture",
+        mocker: MockerFixture,
     ) -> None:
         mocker.patch("lazy_email.setup_wizard._check_ollama_running", return_value=False)
         mocker.patch("shutil.which", return_value=None)
@@ -320,8 +313,8 @@ class TestCheckOllama:
 class TestCheckModel:
     def test_model_already_available(
         self,
-        mocker: "MockerFixture",
-        capsys: "CaptureFixture",
+        mocker: MockerFixture,
+        capsys: CaptureFixture,
     ) -> None:
         settings = Mock()
         settings.ollama_model = "qwen2.5:3b"
@@ -340,8 +333,7 @@ class TestCheckModel:
 
     def test_model_missing_user_pulls(
         self,
-        mocker: "MockerFixture",
-        capsys: "CaptureFixture",
+        mocker: MockerFixture,
     ) -> None:
         settings = Mock()
         settings.ollama_model = "qwen2.5:3b"
@@ -349,7 +341,7 @@ class TestCheckModel:
 
         call_count = 0
 
-        def fake_run(cmd, **kwargs):
+        def fake_run(cmd, **_kwargs):
             nonlocal call_count
             call_count += 1
             if cmd == ["ollama", "list"]:
@@ -369,7 +361,7 @@ class TestCheckModel:
 
     def test_model_missing_user_skips(
         self,
-        mocker: "MockerFixture",
+        mocker: MockerFixture,
     ) -> None:
         settings = Mock()
         settings.ollama_model = "qwen2.5:3b"
@@ -388,7 +380,7 @@ class TestCheckModel:
 
     def test_ollama_list_timeout_falls_through(
         self,
-        mocker: "MockerFixture",
+        mocker: MockerFixture,
     ) -> None:
         settings = Mock()
         settings.ollama_model = "qwen2.5:3b"
@@ -412,9 +404,9 @@ class TestCheckModel:
 class TestVerifyConnections:
     def test_all_connections_pass(
         self,
-        mocker: "MockerFixture",
+        mocker: MockerFixture,
         mock_gmail_service: Mock,
-        capsys: "CaptureFixture",
+        capsys: CaptureFixture,
     ) -> None:
         settings = Mock()
         settings.spreadsheet_id = "ABC123"
@@ -443,8 +435,7 @@ class TestVerifyConnections:
 
     def test_gmail_failure_returns_false(
         self,
-        mocker: "MockerFixture",
-        capsys: "CaptureFixture",
+        mocker: MockerFixture,
     ) -> None:
         settings = Mock()
         settings.spreadsheet_id = None
@@ -468,9 +459,9 @@ class TestVerifyConnections:
 
     def test_sheets_skipped_when_no_spreadsheet(
         self,
-        mocker: "MockerFixture",
+        mocker: MockerFixture,
         mock_gmail_service: Mock,
-        capsys: "CaptureFixture",
+        capsys: CaptureFixture,
     ) -> None:
         settings = Mock()
         settings.spreadsheet_id = None
@@ -500,8 +491,8 @@ class TestVerifyConnections:
 class TestRunSetupWizard:
     def test_full_success_returns_zero(
         self,
-        mocker: "MockerFixture",
-        capsys: "CaptureFixture",
+        mocker: MockerFixture,
+        capsys: CaptureFixture,
     ) -> None:
         mocker.patch("lazy_email.setup_wizard._check_google_auth", return_value=True)
         mocker.patch("lazy_email.setup_wizard._check_spreadsheet", return_value=True)
@@ -519,8 +510,8 @@ class TestRunSetupWizard:
 
     def test_partial_failure_returns_one(
         self,
-        mocker: "MockerFixture",
-        capsys: "CaptureFixture",
+        mocker: MockerFixture,
+        capsys: CaptureFixture,
     ) -> None:
         mocker.patch("lazy_email.setup_wizard._check_google_auth", return_value=True)
         mocker.patch("lazy_email.setup_wizard._check_spreadsheet", return_value=True)
@@ -538,8 +529,7 @@ class TestRunSetupWizard:
 
     def test_keyboard_interrupt_returns_one(
         self,
-        mocker: "MockerFixture",
-        capsys: "CaptureFixture",
+        mocker: MockerFixture,
     ) -> None:
         mocker.patch(
             "lazy_email.setup_wizard._check_google_auth",

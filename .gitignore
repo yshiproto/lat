@@ -70,6 +70,11 @@ token.json
 # Processing state (contains message IDs)
 processing_state.json
 
+# Durable application audit (contains private email and employer data)
+*.sqlite
+*.sqlite3
+*.sqlite-*
+
 # Logs
 *.log
 logs/
@@ -86,3 +91,5 @@ missingRM.md
 .omx
 .omc
 .ruff_cache
+# Synthetic recruiting fixtures authored from private corpus review (user decision 2026-09-27)
+tests/fixtures/recruiting_synthetic.json

@@ -109,7 +109,7 @@ uv run lazy-email --since 2025-01-01 --spreadsheet-id YOUR_ID --model llama3:8b
 # Process more emails
 uv run lazy-email --since 2025-01-01 --spreadsheet-id YOUR_ID --max-emails 200
 
-# Reset processing state and start fresh
+# Reset processing state AND the local application database (re-ingests all emails)
 uv run lazy-email --since 2025-01-01 --spreadsheet-id YOUR_ID --reset
 
 # Preview extracted data without writing to Sheets
@@ -129,10 +129,10 @@ uv run lazy-email --since 2025-01-01 -v
 | `--since` | Process emails since this date (YYYY-MM-DD) | Required |
 | `--until` | Process emails until this date (YYYY-MM-DD, exclusive) | None |
 | `--spreadsheet-id` | Google Sheets URL or ID | Prompted if not set |
-| `--sheet-name` | Name of sheet tab to write to | Sheet1 |
+| `--sheet-name` | Name of application tracker tab to write to | Applications |
 | `--model` | Ollama model to use | qwen2.5:3b |
 | `--max-emails` | Maximum emails to process | Unlimited |
-| `--reset` | Reset state and start fresh | - |
+| `--reset` | Reset state and start fresh; also clears the local application database | - |
 | `--dry-run` | Preview extracted data without writing to Sheets | - |
 | `--legacy-output` | Use the previous print-based output instead of progress bars | - |
 | `-v, --verbose` | Enable verbose logging | - |

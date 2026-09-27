@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-import sys
 import time
 import urllib.error
 import urllib.request
@@ -228,7 +227,7 @@ def _check_model(step: int, total: int) -> bool:
 
     print(f"  ✗ Model {model} is not available.")
     try:
-        response = input(f"  Pull it now? [Y/n]: ").strip().lower()
+        response = input("  Pull it now? [Y/n]: ").strip().lower()
     except KeyboardInterrupt:
         print()
         print(f"  ⊘ Skipped. Run: ollama pull {model}")
@@ -278,7 +277,7 @@ def _verify_connections(step: int, total: int) -> bool:
     if settings.spreadsheet_id:
         print("  • Sheets access...", end=" ", flush=True)
         try:
-            from lazy_email.sheets.client import SheetsClient, SheetsClientError
+            from lazy_email.sheets.client import SheetsClient
 
             sheets = SheetsClient()
             sheets.verify_connection()
@@ -292,7 +291,7 @@ def _verify_connections(step: int, total: int) -> bool:
     # LLM
     print("  • LLM connection...", end=" ", flush=True)
     try:
-        from lazy_email.llm.extractor import JobApplicationExtractor, LLMExtractorError
+        from lazy_email.llm.extractor import JobApplicationExtractor
 
         extractor = JobApplicationExtractor()
         if extractor.verify_connection():

@@ -8,17 +8,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-# Mock external dependencies before importing main
-sys.modules['google_auth_oauthlib'] = MagicMock()
-sys.modules['google_auth_oauthlib.flow'] = MagicMock()
-sys.modules['google.auth.transport.requests'] = MagicMock()
-sys.modules['google.oauth2.credentials'] = MagicMock()
-sys.modules['googleapiclient'] = MagicMock()
-sys.modules['googleapiclient.discovery'] = MagicMock()
-sys.modules['googleapiclient.errors'] = MagicMock()
-sys.modules['ollama'] = MagicMock()
-sys.modules['tenacity'] = MagicMock()
-
 # Add src to path for testing without installation
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
@@ -256,14 +245,14 @@ class TestHandleResumePrompt:
     """Tests for resume prompt handling."""
 
     def test_no_previous_session_returns_true(self):
-        """Test returns True when no previous session."""
+        """Test proceeding without a reset when there is no previous session."""
         from lazy_email.main import handle_resume_prompt
 
         mock_state_manager = MagicMock()
         mock_state_manager.has_previous_session.return_value = False
 
         result = handle_resume_prompt(mock_state_manager, "2025-01-01")
-        assert result is True
+        assert result == (True, False)
 
     @patch("builtins.input", return_value="y")
     def test_resume_same_date_yes(self, _mock_input):
@@ -280,7 +269,7 @@ class TestHandleResumePrompt:
         mock_state_manager.get_resume_prompt.return_value = "Resume? (y/n): "
 
         result = handle_resume_prompt(mock_state_manager, "2025-01-01")
-        assert result is True
+        assert result == (True, False)
         mock_state_manager.reset.assert_not_called()
 
     @patch("builtins.input", return_value="n")
@@ -298,7 +287,7 @@ class TestHandleResumePrompt:
         mock_state_manager.get_resume_prompt.return_value = "Resume? (y/n): "
 
         result = handle_resume_prompt(mock_state_manager, "2025-01-01")
-        assert result is True
+        assert result == (True, True)
         mock_state_manager.reset.assert_called_once()
 
     @patch("builtins.input", return_value="3")
@@ -315,7 +304,7 @@ class TestHandleResumePrompt:
         )
 
         result = handle_resume_prompt(mock_state_manager, "2025-01-01")
-        assert result is False
+        assert result == (False, False)
 
 
 class TestGracefulExit:
@@ -384,143 +373,480 @@ class TestProgressReporter:
 
 
 class TestProcessEmailsProgressBehavior:
-    """Tests for process_emails progress behavior and processing semantics."""
+    """Tests for process_emails progress output and store-first semantics."""
 
     @staticmethod
-    def _email(message_id: str):
+    def _email(message_id: str, company: str = "Acme"):
+        from datetime import timezone
+
         from lazy_email.models.email import EmailMessage
 
+        when = datetime(2025, 1, 1, tzinfo=timezone.utc)
         return EmailMessage(
             message_id=message_id,
-            subject=f"Subject {message_id}",
-            content="content",
-            date_sent=datetime(2025, 1, 1),
+            subject=f"{company} Engineer application update {message_id}",
+            content=f"We received your application for the Engineer role at {company}.",
+            date_sent=when,
+            received_at=when,
             email_link=f"https://mail.example/{message_id}",
             sender="sender@example.com",
         )
 
     @staticmethod
-    def _application(company: str = "Acme", role: str = "Engineer"):
-        from lazy_email.models.email import ApplicationStatus, JobApplication
-
-        return JobApplication(
-            company_name=company,
-            role=role,
-            status=ApplicationStatus.SUBMITTED,
-            date_submitted="2025-01-01",
-            email_link="https://mail.example/msg",
+    def _decision(email, company: str = "Acme"):
+        from lazy_email.models.recruiting import (
+            EmailClassification,
+            EmailType,
+            EventType,
+            ExtractionDecision,
+            RecruitingEvent,
         )
 
+        return ExtractionDecision(
+            classification=EmailClassification(
+                message_id=email.message_id,
+                email_type=EmailType.APPLICATION_EVENT,
+                confidence=0.95,
+                reason="Explicit synthetic recruiting event",
+            ),
+            event=RecruitingEvent(
+                message_id=email.message_id,
+                thread_id=email.thread_id,
+                employer=company,
+                employer_confidence=0.95,
+                role="Engineer",
+                role_confidence=0.95,
+                event_type=EventType.APPLICATION_SUBMITTED,
+                event_confidence=0.95,
+                received_at=email.received_at,
+                raw_subject=email.subject,
+                email_link=email.email_link,
+                evidence=["We received your application."],
+            ),
+        )
+
+    @staticmethod
+    def _store():
+        from lazy_email.state.applications import ApplicationStore
+
+        return ApplicationStore(":memory:")
+
     def test_legacy_output_preserves_step_and_per_email_messages(self, capsys):
-        """Test legacy output keeps the old step and per-email processing UX."""
+        """Test legacy output keeps step markers while ingesting into the store."""
         from lazy_email.cli_progress import ProgressReporter
         from lazy_email.main import process_emails
 
         email = self._email("msg1")
-        app = self._application()
+        decision = self._decision(email)
         gmail_client = MagicMock()
         gmail_client.fetch_messages.return_value = [email]
         extractor = MagicMock()
-        extractor.extract_from_email.return_value = app
+        extractor.extract_from_email.return_value = decision
         sheets_client = MagicMock()
-        sheets_client.get_existing_applications.return_value = {}
-        sheets_client.append_rows.return_value = 1
+        sheets_client.sync_applications.return_value = {"updated": 0, "appended": 1, "unchanged": 0}
         state_manager = MagicMock()
-        state_manager.get_unprocessed.return_value = ["msg1"]
+        store = self._store()
+        try:
+            process_emails(
+                gmail_client=gmail_client,
+                extractor=extractor,
+                sheets_client=sheets_client,
+                state_manager=state_manager,
+                store=store,
+                since_date="2025-01-01",
+                until_date=None,
+                max_emails=None,
+                dry_run=False,
+                reporter=ProgressReporter.legacy(),
+            )
 
-        process_emails(
-            gmail_client=gmail_client,
-            extractor=extractor,
-            sheets_client=sheets_client,
-            state_manager=state_manager,
-            since_date="2025-01-01",
-            until_date=None,
-            max_emails=None,
-            dry_run=False,
-            reporter=ProgressReporter.legacy(),
-        )
+            captured = capsys.readouterr()
+            assert "[2/4] Fetching emails since 2025-01-01" in captured.out
+            assert "[1/1] Processing..." in captured.out
+            applications = store.applications()
+            assert len(applications) == 1
+            app_id = applications[0].application_id
+            assert f"✓ Acme -> {app_id[:8]}" in captured.out
+            assert "✓ Tracker synced: 1 appended, 0 updated, 0 unchanged" in captured.out
+            # State marking happens only after the durable ingest succeeded.
+            state_manager.mark_processed.assert_called_once_with("msg1")
+            sheets_client.sync_applications.assert_called_once_with(applications)
+            state_manager.mark_written.assert_called_once_with(1)
+            state_manager.save.assert_called_once()
+        finally:
+            store.close()
 
-        captured = capsys.readouterr()
-        assert "[2/4] Fetching emails since 2025-01-01" in captured.out
-        assert "[1/1] Processing..." in captured.out
-        assert "✓ Acme - Engineer" in captured.out
-        state_manager.mark_processed.assert_called_once_with("msg1")
-        sheets_client.append_rows.assert_called_once_with([app])
-        state_manager.mark_written.assert_called_once_with(1)
-        state_manager.save.assert_called_once()
+    def test_orphaned_rows_surface_in_sync_summary(self, capsys):
+        """Tracker rows missing from the store are reported to the CLI, not deleted."""
+        from lazy_email.cli_progress import ProgressReporter
+        from lazy_email.main import process_emails
 
-    def test_dry_run_preserves_preview_and_skips_sheet_writes(self, capsys):
-        """Test dry-run keeps stable developer output and avoids sheet writes/save."""
+        email = self._email("msg1")
+        decision = self._decision(email)
+        gmail_client = MagicMock()
+        gmail_client.fetch_messages.return_value = [email]
+        extractor = MagicMock()
+        extractor.extract_from_email.return_value = decision
+        sheets_client = MagicMock()
+        sheets_client.sync_applications.return_value = {
+            "updated": 0, "appended": 1, "unchanged": 0, "orphaned": 2,
+        }
+        state_manager = MagicMock()
+        store = self._store()
+        try:
+            process_emails(
+                gmail_client=gmail_client,
+                extractor=extractor,
+                sheets_client=sheets_client,
+                state_manager=state_manager,
+                store=store,
+                since_date="2025-01-01",
+                until_date=None,
+                max_emails=None,
+                dry_run=False,
+                reporter=ProgressReporter.legacy(),
+            )
+            captured = capsys.readouterr()
+            assert "2 tracker row(s) are not in the local store; left untouched" in captured.out
+        finally:
+            store.close()
+
+    def test_dry_run_previews_and_persists_nothing(self, capsys):
+        """Test dry-run prints the application preview without state writes."""
+        from lazy_email.cli_progress import OutputMode, ProgressReporter
+        from lazy_email.main import process_emails
+
+        email = self._email("msg1", company="ExampleCo")
+        decision = self._decision(email, company="ExampleCo")
+        gmail_client = MagicMock()
+        gmail_client.fetch_messages.return_value = [email]
+        extractor = MagicMock()
+        extractor.extract_from_email.return_value = decision
+        state_manager = MagicMock()
+        store = self._store()
+        try:
+            process_emails(
+                gmail_client=gmail_client,
+                extractor=extractor,
+                sheets_client=None,
+                state_manager=state_manager,
+                store=store,
+                since_date="2025-01-01",
+                until_date=None,
+                max_emails=None,
+                dry_run=True,
+                reporter=ProgressReporter(OutputMode.MODERN),
+            )
+
+            captured = capsys.readouterr()
+            # Dry-run forces the stable legacy rendering regardless of mode.
+            assert "Processing all emails (dry-run ignores state)..." in captured.out
+            assert "[1/1] Processing..." in captured.out
+            assert "Preview (dry-run)" in captured.out
+            assert "ExampleCo" in captured.out
+            assert "(No data was written to Google Sheets)" in captured.out
+            state_manager.mark_processed.assert_not_called()
+            state_manager.save.assert_not_called()
+            assert len(store.events()) == 1
+        finally:
+            store.close()
+
+    def test_modern_progress_preserves_processing_semantics(self):
+        """Test non-legacy reporters do not change the store-first call order."""
         from lazy_email.cli_progress import OutputMode, ProgressReporter
         from lazy_email.main import process_emails
 
         email = self._email("msg1")
-        app = self._application("ExampleCo", "Backend Engineer")
+        decision = self._decision(email)
         gmail_client = MagicMock()
         gmail_client.fetch_messages.return_value = [email]
         extractor = MagicMock()
-        extractor.extract_from_email.return_value = app
+        extractor.extract_from_email.return_value = decision
+        sheets_client = MagicMock()
+        sheets_client.sync_applications.return_value = {"updated": 0, "appended": 1, "unchanged": 0}
         state_manager = MagicMock()
+        store = self._store()
+        try:
+            process_emails(
+                gmail_client=gmail_client,
+                extractor=extractor,
+                sheets_client=sheets_client,
+                state_manager=state_manager,
+                store=store,
+                since_date="2025-01-01",
+                until_date=None,
+                max_emails=None,
+                dry_run=False,
+                reporter=ProgressReporter(OutputMode.DETERMINISTIC),
+            )
 
-        process_emails(
-            gmail_client=gmail_client,
-            extractor=extractor,
-            sheets_client=None,
-            state_manager=state_manager,
-            since_date="2025-01-01",
-            until_date=None,
-            max_emails=None,
-            dry_run=True,
-            reporter=ProgressReporter(OutputMode.MODERN),
-        )
+            gmail_client.fetch_messages.assert_called_once_with(
+                since_date="2025-01-01",
+                until_date=None,
+                max_results=None,
+            )
+            # Threadless email has no prior context; extraction receives it explicitly.
+            extractor.extract_from_email.assert_called_once_with(email, [])
+            applications = store.applications()
+            state_manager.mark_processed.assert_called_once_with("msg1")
+            sheets_client.sync_applications.assert_called_once_with(applications)
+            state_manager.mark_written.assert_called_once_with(1)
+            state_manager.save.assert_called_once_with()
+        finally:
+            store.close()
 
-        captured = capsys.readouterr()
-        assert "[2/4] Fetching emails since 2025-01-01" in captured.out
-        assert "Processing all emails (dry-run ignores state)" in captured.out
-        assert "[1/1] Processing..." in captured.out
-        assert "Preview (dry-run)" in captured.out
-        assert "ExampleCo" in captured.out
-        assert "(No data was written to Google Sheets)" in captured.out
-        state_manager.save.assert_not_called()
-        state_manager.mark_written.assert_not_called()
-
-    def test_modern_progress_preserves_non_dry_run_processing_semantics(self):
-        """Test modern progress wrapping does not change core call conditions."""
-        from lazy_email.cli_progress import OutputMode, ProgressReporter
+    def test_failed_sync_keeps_events_durable_for_retry(self, capsys):
+        """Test a Sheets outage never loses ingested events."""
+        from lazy_email.cli_progress import ProgressReporter
         from lazy_email.main import process_emails
+        from lazy_email.sheets.client import SheetsClientError
 
         email = self._email("msg1")
-        app = self._application()
+        decision = self._decision(email)
         gmail_client = MagicMock()
         gmail_client.fetch_messages.return_value = [email]
         extractor = MagicMock()
-        extractor.extract_from_email.return_value = app
+        extractor.extract_from_email.return_value = decision
         sheets_client = MagicMock()
-        sheets_client.get_existing_applications.return_value = {}
-        sheets_client.append_rows.return_value = 1
+        sheets_client.sync_applications.side_effect = SheetsClientError("quota")
         state_manager = MagicMock()
-        state_manager.get_unprocessed.return_value = ["msg1"]
+        store = self._store()
+        try:
+            process_emails(
+                gmail_client=gmail_client,
+                extractor=extractor,
+                sheets_client=sheets_client,
+                state_manager=state_manager,
+                store=store,
+                since_date="2025-01-01",
+                until_date=None,
+                max_emails=None,
+                dry_run=False,
+                reporter=ProgressReporter.legacy(),
+            )
 
-        process_emails(
-            gmail_client=gmail_client,
-            extractor=extractor,
-            sheets_client=sheets_client,
-            state_manager=state_manager,
-            since_date="2025-01-01",
-            until_date=None,
-            max_emails=None,
-            dry_run=False,
-            reporter=ProgressReporter(OutputMode.DETERMINISTIC),
-        )
+            captured = capsys.readouterr()
+            assert "the next run will retry the projection" in captured.out
+            assert len(store.events()) == 1
+            assert len(store.applications()) == 1
+            state_manager.mark_processed.assert_called_once_with("msg1")
+            state_manager.save.assert_called_once()
+            state_manager.mark_written.assert_not_called()
+        finally:
+            store.close()
 
-        gmail_client.fetch_messages.assert_called_once_with(
-            since_date="2025-01-01",
-            until_date=None,
-            max_results=None,
-        )
-        extractor.extract_from_email.assert_called_once_with(email)
-        state_manager.mark_processed.assert_called_once_with("msg1")
-        sheets_client.get_existing_applications.assert_called_once_with()
-        sheets_client.append_rows.assert_called_once_with([app])
-        state_manager.mark_written.assert_called_once_with(1)
-        state_manager.save.assert_called_once_with()
+
+class TestProcessEmailsDurability:
+    """Tests for the store-first durability boundary in ``process_emails``."""
+
+    _helpers = TestProcessEmailsProgressBehavior
+
+    def _fixtures(self):
+        email = self._helpers._email("msg1")
+        return email, self._helpers._decision(email)
+
+    @staticmethod
+    def _gmail(email):
+        gmail_client = MagicMock()
+        gmail_client.fetch_messages.return_value = [email]
+        return gmail_client
+
+    @staticmethod
+    def _sheets(appended=1):
+        sheets_client = MagicMock()
+        sheets_client.sync_applications.return_value = {
+            "updated": 0,
+            "appended": appended,
+            "unchanged": 0,
+        }
+        return sheets_client
+
+    def test_empty_fetch_still_retries_projection(self):
+        """A run with no new emails must still sync the persisted projection."""
+        from lazy_email.cli_progress import ProgressReporter
+        from lazy_email.main import process_emails
+
+        email, decision = self._fixtures()
+        gmail_client = MagicMock()
+        gmail_client.fetch_messages.return_value = []
+        extractor = MagicMock()
+        sheets_client = self._sheets(appended=0)
+        state_manager = MagicMock()
+        store = self._helpers._store()
+        store.ingest(email, decision)
+        try:
+            process_emails(
+                gmail_client=gmail_client,
+                extractor=extractor,
+                sheets_client=sheets_client,
+                state_manager=state_manager,
+                store=store,
+                since_date="2025-01-01",
+                until_date=None,
+                max_emails=None,
+                dry_run=False,
+                reporter=ProgressReporter.legacy(),
+            )
+            sheets_client.sync_applications.assert_called_once_with(store.applications())
+            state_manager.mark_written.assert_called_once_with(0)
+            state_manager.save.assert_called_once()
+        finally:
+            store.close()
+
+    def test_state_marking_follows_durable_commit(self):
+        """mark_processed must observe the event already committed in the store."""
+        from lazy_email.cli_progress import ProgressReporter
+        from lazy_email.main import process_emails
+
+        email, decision = self._fixtures()
+        extractor = MagicMock()
+        extractor.extract_from_email.return_value = decision
+        state_manager = MagicMock()
+        store = self._helpers._store()
+        observed = {}
+
+        def spy(message_id: str) -> None:
+            observed["committed"] = store.is_processed(message_id)
+
+        state_manager.mark_processed.side_effect = spy
+        try:
+            process_emails(
+                gmail_client=self._gmail(email),
+                extractor=extractor,
+                sheets_client=self._sheets(),
+                state_manager=state_manager,
+                store=store,
+                since_date="2025-01-01",
+                until_date=None,
+                max_emails=None,
+                dry_run=False,
+                reporter=ProgressReporter.legacy(),
+            )
+            state_manager.mark_processed.assert_called_once_with("msg1")
+            assert observed == {"committed": True}
+        finally:
+            store.close()
+
+    def test_extraction_failure_retries_once_then_succeeds(self, capsys):
+        """A transient LLM error is retried and the email still commits."""
+        from lazy_email.cli_progress import ProgressReporter
+        from lazy_email.llm.extractor import LLMExtractorError
+        from lazy_email.main import process_emails
+
+        email, decision = self._fixtures()
+        extractor = MagicMock()
+        extractor.extract_from_email.side_effect = [LLMExtractorError("down"), decision]
+        state_manager = MagicMock()
+        store = self._helpers._store()
+        try:
+            process_emails(
+                gmail_client=self._gmail(email),
+                extractor=extractor,
+                sheets_client=self._sheets(),
+                state_manager=state_manager,
+                store=store,
+                since_date="2025-01-01",
+                until_date=None,
+                max_emails=None,
+                dry_run=False,
+                reporter=ProgressReporter.legacy(),
+            )
+            captured = capsys.readouterr()
+            assert extractor.extract_from_email.call_count == 2
+            assert "stayed unprocessed" not in captured.out
+            assert store.is_processed("msg1") is True
+            state_manager.mark_processed.assert_called_once_with("msg1")
+        finally:
+            store.close()
+
+    def test_persistent_extraction_failure_never_marks_processed(self, capsys):
+        """Exhausted retries leave the email unprocessed and abort nothing."""
+        from lazy_email.cli_progress import ProgressReporter
+        from lazy_email.llm.extractor import LLMExtractorError
+        from lazy_email.main import process_emails
+
+        email, _decision = self._fixtures()
+        extractor = MagicMock()
+        extractor.extract_from_email.side_effect = LLMExtractorError("down")
+        sheets_client = self._sheets(appended=0)
+        state_manager = MagicMock()
+        store = self._helpers._store()
+        try:
+            process_emails(
+                gmail_client=self._gmail(email),
+                extractor=extractor,
+                sheets_client=sheets_client,
+                state_manager=state_manager,
+                store=store,
+                since_date="2025-01-01",
+                until_date=None,
+                max_emails=None,
+                dry_run=False,
+                reporter=ProgressReporter.legacy(),
+            )
+            captured = capsys.readouterr()
+            assert "✗ Extraction failed" in captured.out
+            assert "1 email(s) stayed unprocessed" in captured.out
+            assert extractor.extract_from_email.call_count == 2
+            assert store.is_processed("msg1") is False
+            assert store.events() == []
+            assert store.applications() == []
+            state_manager.mark_processed.assert_not_called()
+            # Sync still runs, but the empty projection writes no sheet rows.
+            state_manager.mark_written.assert_called_once_with(0)
+            state_manager.save.assert_called_once()
+        finally:
+            store.close()
+
+    def test_next_run_reprojects_after_failed_sync(self, capsys):
+        """The promised next run re-projects durable events without re-ingest."""
+        from lazy_email.cli_progress import ProgressReporter
+        from lazy_email.main import process_emails
+        from lazy_email.sheets.client import SheetsClientError
+
+        email, decision = self._fixtures()
+        extractor = MagicMock()
+        extractor.extract_from_email.return_value = decision
+        sheets_client = self._sheets()
+        sheets_client.sync_applications.side_effect = SheetsClientError("quota")
+        store = self._helpers._store()
+        kwargs = {
+            "since_date": "2025-01-01",
+            "until_date": None,
+            "max_emails": None,
+            "dry_run": False,
+            "reporter": ProgressReporter.legacy(),
+        }
+        try:
+            first = MagicMock()
+            process_emails(
+                gmail_client=self._gmail(email),
+                extractor=extractor,
+                sheets_client=sheets_client,
+                state_manager=first,
+                store=store,
+                **kwargs,
+            )
+            assert "the next run will retry the projection" in capsys.readouterr().out
+
+            sheets_client.sync_applications.side_effect = None
+            second = MagicMock()
+            process_emails(
+                gmail_client=self._gmail(email),
+                extractor=extractor,
+                sheets_client=sheets_client,
+                state_manager=second,
+                store=store,
+                **kwargs,
+            )
+            captured = capsys.readouterr()
+            # Already-ingested email is skipped; only the projection retries.
+            assert "Skipping 1 already processed emails" in captured.out
+            assert "✓ Tracker synced: 1 appended" in captured.out
+            assert extractor.extract_from_email.call_count == 1
+            assert len(store.events()) == 1
+            sheets_client.sync_applications.assert_called_with(store.applications())
+            second.mark_written.assert_called_once_with(1)
+            second.save.assert_called_once()
+        finally:
+            store.close()

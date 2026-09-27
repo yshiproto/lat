@@ -7,7 +7,6 @@ from CLI arguments.
 
 import os
 from pathlib import Path
-from typing import Optional
 
 from dotenv import load_dotenv
 from platformdirs import user_config_dir
@@ -26,13 +25,15 @@ class Settings(BaseSettings):
 
     Attributes:
         spreadsheet_id: Google Sheets spreadsheet ID from the URL.
-        sheet_name: Name of the sheet tab to write to.
+        sheet_name: Legacy tracker tab name; the application tracker uses its
+            own tab (--sheet-name / DEFAULT_TRACKER_SHEET) instead.
         ollama_model: Ollama model name for LLM extraction.
         ollama_host: Ollama server URL.
         gmail_requests_per_second: Rate limit for Gmail API requests.
         sheets_writes_per_minute: Rate limit for Sheets API writes.
         sheets_batch_size: Number of rows to batch before writing.
         state_file_path: Path to the processing state JSON file.
+        application_db_path: Path to the SQLite application/event store.
         credentials_path: Path to Google OAuth credentials.json file.
         token_path: Path to store the OAuth token.json file.
     """
@@ -76,6 +77,11 @@ class Settings(BaseSettings):
         default=Path("processing_state.json"),
         description="Path to state file",
     )
+    # Persistent application/event store
+    application_db_path: Path = Field(
+        default=Path("applications.sqlite"),
+        description="Path to the SQLite application/event store",
+    )
 
     # OAuth Paths
     credentials_path: Path = Field(
@@ -116,13 +122,14 @@ class Settings(BaseSettings):
             sheets_writes_per_minute=int(os.getenv("SHEETS_WRITES_PER_MINUTE", "50")),
             sheets_batch_size=int(os.getenv("SHEETS_BATCH_SIZE", "50")),
             state_file_path=Path(os.getenv("STATE_FILE_PATH", "processing_state.json")),
+            application_db_path=Path(os.getenv("APPLICATION_DB_PATH") or "applications.sqlite"),
             credentials_path=Path(os.getenv("CREDENTIALS_PATH", "credentials.json")),
             token_path=default_token_path,
         )
 
 
 # Global settings instance
-_settings: Optional[Settings] = None
+_settings: Settings | None = None
 
 
 def get_settings() -> Settings:
@@ -138,9 +145,10 @@ def get_settings() -> Settings:
 
 
 def update_settings(
-    spreadsheet_id: Optional[str] = None,
-    sheet_name: Optional[str] = None,
-    ollama_model: Optional[str] = None,
+    spreadsheet_id: str | None = None,
+    sheet_name: str | None = None,
+    ollama_model: str | None = None,
+    application_db_path: Path | None = None,
 ) -> Settings:
     """Update global settings with CLI overrides.
 
@@ -148,6 +156,7 @@ def update_settings(
         spreadsheet_id: Override spreadsheet ID from CLI.
         sheet_name: Override sheet name from CLI.
         ollama_model: Override Ollama model from CLI.
+        application_db_path: Override SQLite application-store path from CLI.
 
     Returns:
         Updated Settings instance.
@@ -165,6 +174,7 @@ def update_settings(
         sheets_writes_per_minute=current.sheets_writes_per_minute,
         sheets_batch_size=current.sheets_batch_size,
         state_file_path=current.state_file_path,
+        application_db_path=application_db_path or current.application_db_path,
         credentials_path=current.credentials_path,
         token_path=current.token_path,
     )

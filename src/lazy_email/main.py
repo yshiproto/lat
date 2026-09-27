@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import NoReturn
 
 from lazy_email.auth.google_auth import (
@@ -23,9 +24,10 @@ from lazy_email.cli_progress import ProgressReporter, create_progress_reporter
 from lazy_email.config import get_settings, update_settings
 from lazy_email.gmail.client import GmailClient, GmailClientError
 from lazy_email.llm.extractor import JobApplicationExtractor, LLMExtractorError
-from lazy_email.models.email import JobApplication
+from lazy_email.models.recruiting import Application
 from lazy_email.sheets.client import SheetsClient, SheetsClientError
 from lazy_email.state import StateManager
+from lazy_email.state.applications import ApplicationStore
 
 # Configure logging
 logging.basicConfig(
@@ -34,6 +36,10 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 logger = logging.getLogger(__name__)
+
+#: Default tab for the application-centric projection. Deliberately distinct
+#: from the legacy five-column tracker so old data is never rewritten.
+DEFAULT_TRACKER_SHEET = "Applications"
 
 
 class GracefulExit(Exception):
@@ -142,7 +148,7 @@ def create_parser() -> argparse.ArgumentParser:
         "--sheet-name",
         type=str,
         default=None,
-        help="Name of the sheet tab to write to (default: Sheet1)",
+        help="Name of the application tracker tab to write to (default: Applications)",
     )
 
     parser.add_argument(
@@ -162,8 +168,21 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--reset",
         action="store_true",
-        help="Reset processing state and start fresh",
+        help="Reset processing state and the application database, then start fresh",
     )
+    parser.add_argument(
+        "--rules-only",
+        action="store_true",
+        help="Use deterministic rules only; never call the local LLM",
+    )
+
+    parser.add_argument(
+        "--apps-db",
+        type=Path,
+        default=None,
+        help="Path to the SQLite application/event store (default: applications.sqlite)",
+    )
+
 
     parser.add_argument(
         "--dry-run",
@@ -304,6 +323,7 @@ def check_prerequisites(
     _state_manager: StateManager,
     dry_run: bool = False,
     reporter: ProgressReporter | None = None,
+    rules_only: bool = False,
 ) -> bool:
     """Check all prerequisites are met before processing.
 
@@ -311,6 +331,7 @@ def check_prerequisites(
         state_manager: StateManager for resume detection.
         dry_run: If True, skip Google Sheets connection check.
         reporter: Progress reporter controlling modern vs legacy output.
+        rules_only: If True, skip Ollama/LLM checks entirely.
 
     Returns:
         True if all prerequisites pass, False otherwise.
@@ -354,6 +375,10 @@ def check_prerequisites(
                 print("✗")
                 print(f"\nSheets error: {e}")
                 return False
+
+        if rules_only:
+            print("  • Rules-only mode: skipping Ollama checks")
+            return True
 
         # Check Ollama is running (with auto-start prompt)
         print("  • Checking Ollama...", end=" ", flush=True)
@@ -414,6 +439,10 @@ def check_prerequisites(
             print(f"\nSheets error: {e}")
             return False
 
+    if rules_only:
+        reporter.message("  • Rules-only mode: skipping Ollama checks")
+        return True
+
     with reporter.status("Checking Ollama"):
         ollama_running = check_ollama_running()
     if ollama_running:
@@ -436,7 +465,7 @@ def check_prerequisites(
 
     return True
 
-def handle_resume_prompt(state_manager: StateManager, since_date: str) -> bool:
+def handle_resume_prompt(state_manager: StateManager, since_date: str) -> tuple[bool, bool]:
     """Handle resume prompt for previous session.
 
     Args:
@@ -444,10 +473,12 @@ def handle_resume_prompt(state_manager: StateManager, since_date: str) -> bool:
         since_date: The --since date from current invocation.
 
     Returns:
-        True to continue (resume or fresh start), False to abort.
+        ``(proceed, fresh_start)``. ``proceed`` is False to abort. ``fresh_start``
+        is True when the user opted to reset, so the application database is
+        cleared alongside the JSON state.
     """
     if not state_manager.has_previous_session():
-        return True
+        return True, False
 
     # Check if since_date matches
     if state_manager.state.since_date and state_manager.state.since_date != since_date:
@@ -462,13 +493,13 @@ def handle_resume_prompt(state_manager: StateManager, since_date: str) -> bool:
             choice = input("\nChoice (1/2/3): ").strip()
             if choice == "1":
                 state_manager.set_since_date(since_date)
-                return True
+                return True, False
             elif choice == "2":
                 state_manager.reset()
                 state_manager.set_since_date(since_date)
-                return True
+                return True, True
             elif choice == "3":
-                return False
+                return False, False
             print("Invalid choice. Please enter 1, 2, or 3.")
 
     # Same date - offer to resume
@@ -479,13 +510,28 @@ def handle_resume_prompt(state_manager: StateManager, since_date: str) -> bool:
         response = input().strip().lower()
         if response in ("y", "yes"):
             print("✓ Resuming previous session")
-            return True
+            return True, False
         elif response in ("n", "no"):
             print("Starting fresh...")
             state_manager.reset()
             state_manager.set_since_date(since_date)
-            return True
+            return True, True
         print("Please enter 'y' or 'n': ", end="", flush=True)
+
+
+def _preview_applications(applications: list[Application], reviewer: str = "  ") -> None:
+    """Print the current application projections without touching any client."""
+    if not applications:
+        print(f"{reviewer}No applications recognized by the tracker.")
+        return
+    print(f"\n{reviewer}{'#':<4} {'Company':<30} {'Role':<32} {'Status':<18} Applied")
+    print(f"{reviewer}{'─' * 4} {'─' * 30} {'─' * 32} {'─' * 18} {'─' * 10}")
+    for i, app in enumerate(applications, 1):
+        company = app.company[:28] + ".." if len(app.company) > 30 else app.company
+        role = (app.role or "")[:30] + ".." if len(app.role or "") > 32 else (app.role or "")
+        applied = app.date_applied.strftime("%Y-%m-%d") if app.date_applied else ""
+        print(f"{reviewer}{i:<4} {company:<30} {role:<32} {app.current_status.value:<18} {applied}")
+    print(f"\n{reviewer}Total: {len(applications)} applications")
 
 
 def process_emails(
@@ -493,23 +539,28 @@ def process_emails(
     extractor: JobApplicationExtractor,
     sheets_client: SheetsClient | None,
     state_manager: StateManager,
+    store: ApplicationStore,
     since_date: str,
     until_date: str | None,
     max_emails: int | None,
     dry_run: bool = False,
     reporter: ProgressReporter | None = None,
 ) -> None:
-    """Main processing loop: fetch, extract, write.
+    """Fetch emails, extract decisions, ingest them, and sync the tracker.
+
+    The SQLite store is the source of truth; the spreadsheet is a projection
+    that can be retried on a later run without losing any events.
 
     Args:
         gmail_client: Gmail API client.
-        extractor: LLM extractor.
+        extractor: Rule-first extractor (optional local LLM fallback).
         sheets_client: Sheets API client (None in dry-run mode).
-        state_manager: State manager for tracking.
+        state_manager: State manager for resume tracking.
+        store: Durable application/event store (memory-backed in dry-run).
         since_date: Start date filter for emails (inclusive).
         until_date: End date filter for emails (exclusive).
         max_emails: Maximum emails to process.
-        dry_run: If True, print preview instead of writing to Sheets.
+        dry_run: If True, preview only and persist nothing.
         reporter: Progress reporter controlling modern vs legacy output.
     """
     reporter = reporter or ProgressReporter.legacy()
@@ -546,16 +597,12 @@ def process_emails(
 
     if not emails:
         print("  No emails to process.")
-        return
-
-    # Filter out already processed (skip in dry-run mode)
-    if dry_run:
+        emails_to_process = []
+    elif dry_run:
         emails_to_process = emails
         print("  Processing all emails (dry-run ignores state)...")
     else:
-        email_ids = [e.message_id for e in emails]
-        unprocessed_ids = set(state_manager.get_unprocessed(email_ids))
-        emails_to_process = [e for e in emails if e.message_id in unprocessed_ids]
+        emails_to_process = [e for e in emails if not store.is_processed(e.message_id)]
 
         skipped = len(emails) - len(emails_to_process)
         if skipped > 0:
@@ -563,148 +610,120 @@ def process_emails(
 
         if not emails_to_process:
             print("  All emails already processed.")
-            return
 
-    print(f"  Processing {len(emails_to_process)} new emails...")
+    if emails_to_process:
+        print(f"  Processing {len(emails_to_process)} new emails...")
 
     if use_legacy_output:
         print_step(3, 4, "Extracting job application data...")
     else:
         reporter.step(3, 4, "Extracting job application data...")
 
-    # Process each email
-    applications: list[JobApplication] = []
+    # Extract and ingest each email; the store commits before state marking.
+    ingested = 0
+    failed: list[str] = []
     email_iterator = enumerate(emails_to_process, 1)
     if not use_legacy_output:
         email_iterator = enumerate(
             reporter.track(
                 emails_to_process,
-                description="Transferring job applications",
+                description="Classifying recruiting emails",
                 total=len(emails_to_process),
             ),
             1,
         )
 
     for i, email in email_iterator:
+        if use_legacy_output:
+            print(f"  [{i}/{len(emails_to_process)}] Processing...", end=" ", flush=True)
+
         try:
+            try:
+                decision = extractor.extract_from_email(
+                    email, store.context(email.thread_id)
+                )
+            except LLMExtractorError as exc:
+                # One retry for a transient service failure; never mark on error.
+                logger.warning(
+                    "Extraction failed for %s; retrying once: %s", email.message_id, exc
+                )
+                decision = extractor.extract_from_email(email, store.context(email.thread_id))
+        except LLMExtractorError as exc:
+            failed.append(email.message_id)
             if use_legacy_output:
-                print(f"  [{i}/{len(emails_to_process)}] Processing...", end=" ", flush=True)
+                print(f"✗ Extraction failed: {exc}")
+            else:
+                reporter.failure(f"Extraction failed for {email.message_id}")
+            continue
 
-            # Extract data
-            application = extractor.extract_from_email(email)
-            applications.append(application)
+        application_id = store.ingest(email, decision)
+        ingested += 1
 
-            # Mark as processed (skip in dry-run mode)
-            if not dry_run:
-                state_manager.mark_processed(email.message_id)
-
-            if use_legacy_output:
-                print(f"✓ {application.company_name} - {application.role}")
-
-        except LLMExtractorError as e:
-            print(f"✗ Extraction failed: {e}")
-            # Still mark as processed to avoid retry loops
+        # Only after the durable ingest may the message count as processed.
+        if not dry_run:
             state_manager.mark_processed(email.message_id)
 
+        if use_legacy_output:
+            event = decision.event
+            if event is not None:
+                label = event.employer or event.role or event.event_type.value
+                suffix = f" -> {application_id[:8]}" if application_id else " (review)"
+            else:
+                label = decision.classification.email_type.value
+                suffix = ""
+            print(f"✓ {label}{suffix}")
+
     if not use_legacy_output:
-        reporter.success(f"Extracted {len(applications)} applications")
+        reporter.success(f"Ingested {ingested} email decisions")
+    if failed:
+        print(
+            f"  ⚠ {len(failed)} email(s) stayed unprocessed (transient LLM errors); "
+            "rerun to retry"
+        )
 
     if use_legacy_output:
         print_step(4, 4, "Writing to Google Sheets..." if not dry_run else "Preview (dry-run)...")
     else:
         reporter.step(4, 4, "Writing to Google Sheets...")
 
-    if not applications:
-        print("  No applications to write.")
-        return
+    applications = store.applications()
 
-    # Dry-run: print preview table and return without writing
+    # Dry-run: print preview table and return without writing anything.
     if dry_run:
-        print(f"\n  {'#':<4} {'Company Name':<35} {'Role':<40} {'Status'}")
-        print(f"  {'─'*4} {'─'*35} {'─'*40} {'─'*30}")
-        for i, app in enumerate(applications, 1):
-            company = app.company_name[:33] + ".." if len(app.company_name) > 35 else app.company_name
-            role = app.role[:38] + ".." if len(app.role) > 40 else app.role
-            print(f"  {i:<4} {company:<35} {role:<40} {app.status.value}")
-        print(f"\n  Total: {len(applications)} applications extracted")
+        _preview_applications(applications)
+        reviews = store.reviews()
+        if reviews:
+            print(f"  {len(reviews)} email(s) flagged for review")
         print("  (No data was written to Google Sheets)")
         return
 
-    # Import deduplication helpers
-    from lazy_email.models.email import normalize_company_name, normalize_role, should_update_status
-
-    # Fetch existing applications for deduplication
-    if use_legacy_output:
-        print("  Loading existing applications for deduplication...", end=" ", flush=True)
-        try:
-            existing_apps = sheets_client.get_existing_applications()
-            print(f"✓ ({len(existing_apps)} existing)")
-        except SheetsClientError as e:
-            print(f"✗ ({e})")
-            existing_apps = {}
-    else:
-        try:
-            with reporter.status("Loading existing applications for deduplication"):
-                existing_apps = sheets_client.get_existing_applications()
-            reporter.success(f"Loaded {len(existing_apps)} existing applications")
-        except SheetsClientError as e:
-            reporter.failure(f"Could not load existing applications ({e})")
-            existing_apps = {}
-
-    # Separate into new applications vs updates
-    new_applications: list[JobApplication] = []
-    updates_count = 0
-    skipped_count = 0
-
-    for app in applications:
-        key = (normalize_company_name(app.company_name), normalize_role(app.role))
-
-        if key in existing_apps:
-            row_idx, current_status, _ = existing_apps[key]
-            # row_idx == 0 means it's an in-batch duplicate (not yet written to sheet)
-            if row_idx == 0:
-                # Skip in-batch duplicates - we'll just keep the first one
-                skipped_count += 1
-                continue
-            if should_update_status(current_status, app.status):
-                # Update existing row with new status and email link
-                try:
-                    sheets_client.update_row(row_idx, app.status, app.email_link)
-                    updates_count += 1
-                    print(f"  ↻ Updated: {app.company_name} - {app.role} ({current_status.value} → {app.status.value})")
-                except SheetsClientError as e:
-                    print(f"  ✗ Failed to update {app.company_name}: {e}")
-            else:
-                skipped_count += 1
-        else:
-            new_applications.append(app)
-            # Add to existing_apps to handle duplicates within this batch (row_idx=0 marks as in-batch)
-            existing_apps[key] = (0, app.status, app.email_link)
-
-    if skipped_count > 0:
-        print(f"  ⊘ Skipped {skipped_count} duplicates (no status change)")
-
-    # Write only new applications
-    if new_applications:
+    # Sync the projection. A failed sync never rolls back ingested events;
+    # the next run re-projects the same state without duplicating rows.
+    if sheets_client is not None:
         try:
             if use_legacy_output:
-                written = sheets_client.append_rows(new_applications)
+                sync_result = sheets_client.sync_applications(applications)
             else:
-                with reporter.status("Adding new rows to Google Sheets"):
-                    written = sheets_client.append_rows(new_applications)
-            state_manager.mark_written(written)
-            print(f"  ✓ Added {written} new rows")
+                with reporter.status("Syncing application tracker"):
+                    sync_result = sheets_client.sync_applications(applications)
+            state_manager.mark_written(sync_result["appended"])
+            print(
+                f"  ✓ Tracker synced: {sync_result['appended']} appended, "
+                f"{sync_result['updated']} updated, {sync_result['unchanged']} unchanged"
+            )
+            if sync_result.get("orphaned"):
+                print(
+                    f"    ⚠ {sync_result['orphaned']} tracker row(s) are not in the "
+                    "local store; left untouched for review"
+                )
         except SheetsClientError as e:
-            print(f"  ✗ Failed to write to sheet: {e}")
-    else:
-        print("  No new applications to add.")
-
-    if updates_count > 0:
-        print(f"  ✓ Updated {updates_count} existing rows")
+            print(f"  ✗ Failed to sync tracker: {e}")
+            print("    Events are persisted; the next run will retry the projection.")
 
     # Final save (skip in dry-run so the same emails can be re-processed)
     if not dry_run:
         state_manager.save()
+
 
 def _handle_login_command(args: list[str]) -> int:
     """Handle ``lazy-email login [--reauth]``."""
@@ -746,6 +765,10 @@ def main() -> int:
         return _handle_login_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "setup":
         return _handle_setup_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "evaluate":
+        from lazy_email.evaluation.__main__ import main as evaluation_main
+
+        return evaluation_main(sys.argv[2:])
 
     parser = create_parser()
     args = parser.parse_args()
@@ -782,12 +805,15 @@ def main() -> int:
             else:
                 print("   Please enter a valid spreadsheet URL or ID.")
 
-    # Apply CLI overrides to settings
+    # Apply CLI overrides to settings. The application tracker deliberately
+    # defaults to its own tab so the legacy sheet is never rewritten.
     update_settings(
         spreadsheet_id=spreadsheet_id,
-        sheet_name=args.sheet_name,
+        sheet_name=args.sheet_name or DEFAULT_TRACKER_SHEET,
         ollama_model=args.model,
+        application_db_path=args.apps_db,
     )
+    settings = get_settings()
 
     # Initialize state manager
     state_manager = StateManager()
@@ -797,8 +823,9 @@ def main() -> int:
     setup_signal_handlers(state_manager)
 
     # Handle --reset flag
+    fresh_start = args.reset
     if args.reset:
-        print("Resetting processing state...")
+        print("Resetting processing state and application database...")
         state_manager.reset()
         print("✓ State reset complete\n")
 
@@ -806,23 +833,36 @@ def main() -> int:
     state_manager.set_since_date(args.since)
 
     # Handle resume prompt (skip in dry-run mode)
-    if not args.dry_run and not handle_resume_prompt(state_manager, args.since):
-        print("Aborted.")
-        return 0
+    if not args.dry_run:
+        proceed, prompted_fresh = handle_resume_prompt(state_manager, args.since)
+        if not proceed:
+            print("Aborted.")
+            return 0
+        fresh_start = fresh_start or prompted_fresh
 
     if args.dry_run:
         print("Dry-run mode: results will be previewed, nothing written to Sheets\n")
 
     # Check prerequisites
-    if not check_prerequisites(state_manager, dry_run=args.dry_run, reporter=reporter):
+    if not check_prerequisites(
+        state_manager,
+        dry_run=args.dry_run,
+        reporter=reporter,
+        rules_only=args.rules_only,
+    ):
         print("\n✗ Prerequisites check failed. Please fix the issues above.")
         return 1
 
-    # Initialize clients
+    # Initialize clients. Dry-run uses an in-memory store so nothing persists.
+    store: ApplicationStore | None = None
     try:
         gmail_client = GmailClient()
-        extractor = JobApplicationExtractor()
+        extractor = JobApplicationExtractor(rules_only=args.rules_only)
         sheets_client = None if args.dry_run else SheetsClient()
+        store = ApplicationStore(":memory:" if args.dry_run else settings.application_db_path)
+        if fresh_start:
+            store.reset()
+            print("✓ Application database reset\n")
     except Exception as e:
         print(f"\n✗ Failed to initialize: {e}")
         return 1
@@ -834,6 +874,7 @@ def main() -> int:
             extractor=extractor,
             sheets_client=sheets_client,
             state_manager=state_manager,
+            store=store,
             since_date=args.since,
             until_date=args.until,
             max_emails=args.max_emails,
@@ -845,6 +886,9 @@ def main() -> int:
         print(f"\n✗ Error: {e}")
         state_manager.save()
         return 1
+    finally:
+        if store is not None:
+            store.close()
 
     # Print summary
     print("\n" + "=" * 60)

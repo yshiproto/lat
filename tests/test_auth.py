@@ -3,7 +3,7 @@
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
 import pytest
 from google.oauth2.credentials import Credentials
@@ -184,7 +184,7 @@ class TestGetCredentials:
             return_value=mock_expired_credentials,
         )
 
-        def refresh_side_effect(request):
+        def refresh_side_effect(_request):
             mock_expired_credentials.valid = True
             mock_expired_credentials.expired = False
 

@@ -1,13 +1,15 @@
-"""Google Sheets API client module with batching.
+"""Google Sheets API client for the application-centric tracker tab.
 
 This module provides a high-level interface to the Google Sheets API for
-appending job application data with automatic batching to respect rate limits.
+syncing persistent job-application entities (one row per application) with
+automatic batching to respect rate limits.
 """
 
 import logging
+import re
 import time
-from datetime import datetime
-from typing import Optional
+from collections.abc import Sequence
+from datetime import datetime, timezone
 
 from googleapiclient.discovery import Resource
 from googleapiclient.errors import HttpError
@@ -18,11 +20,79 @@ from tenacity import (
     wait_exponential,
 )
 
-from lazy_email.config import get_settings
 from lazy_email.auth.google_auth import get_sheets_service
-from lazy_email.models.email import ApplicationStatus, JobApplication
+from lazy_email.config import get_settings
+from lazy_email.models.recruiting import Application
 
 logger = logging.getLogger(__name__)
+
+#: One row per persistent application; column order defines the tracker layout.
+TRACKER_HEADERS: list[str] = [
+    "Company",
+    "Role",
+    "Location",
+    "Date Applied",
+    "Current Status",
+    "Last Updated",
+    "Latest Event",
+    "Requisition ID",
+    "Application ID",
+    "Confidence / Review Flag",
+    "Source / Notes",
+    "Most Recent Email",
+    "Original Application Email",
+]
+
+APP_ID_COL = TRACKER_HEADERS.index("Application ID")  # 0-based -> column I
+
+_GMAIL_LINK = "https://mail.google.com/mail/u/0/#inbox/{message_id}"
+
+
+def _column_letter(index: int) -> str:
+    """Convert a 0-based column index to a spreadsheet column letter."""
+    letters = ""
+    index += 1
+    while index:
+        index, rem = divmod(index - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+_TRACKER_RANGE = f"A:{_column_letter(len(TRACKER_HEADERS) - 1)}"
+
+
+def application_to_row(application: Application) -> list[str]:
+    """Render a persistent application as one tracker row.
+
+    Args:
+        application: The application entity to project.
+
+    Returns:
+        Cell values in :data:`TRACKER_HEADERS` order. Unknown values stay
+        blank instead of receiving fabricated placeholders.
+    """
+    source_ids = application.source_message_ids
+    recent = _GMAIL_LINK.format(message_id=source_ids[-1]) if source_ids else ""
+    origin = _GMAIL_LINK.format(message_id=source_ids[0]) if source_ids else ""
+    if application.review_required:
+        flag = f"REVIEW ({application.confidence:.2f})"
+    else:
+        flag = f"{application.confidence:.2f}"
+    return [
+        application.company,
+        application.role or "",
+        application.location or "",
+        application.date_applied.strftime("%Y-%m-%d") if application.date_applied else "",
+        application.current_status.value,
+        application.last_updated.strftime("%Y-%m-%d %H:%M"),
+        application.latest_event.value,
+        application.requisition_id or "",
+        application.application_id,
+        flag,
+        ", ".join(source_ids),
+        recent,
+        origin,
+    ]
 
 
 class SheetsClientError(Exception):
@@ -34,30 +104,23 @@ class SheetsClientError(Exception):
 class SheetsClient:
     """Google Sheets API client with batching and rate limiting.
 
-    This client provides methods to append job application data to a
-    Google Sheet with automatic batching to stay within API rate limits
-    (60 writes/minute).
-
-    Spreadsheet column structure:
-    - Column A: Company Name
-    - Column B: Application Status (dropdown)
-    - Column C: Role
-    - Column D: Date Submitted
-    - Column E: Link to Job Email
+    The tracker tab holds exactly one row per application entity, keyed by
+    the Application ID column. Syncing rewrites changed rows in place and
+    appends unseen applications; it never appends a row per email.
 
     Attributes:
-        service: Authenticated Sheets API service resource.
-        spreadsheet_id: Google Sheets spreadsheet ID.
-        sheet_name: Name of the sheet tab to write to.
-        batch_size: Number of rows to batch before writing.
+        service: Authenticated Sheets API service.
+        spreadsheet_id: Target spreadsheet ID.
+        sheet_name: Tracker tab name.
+        batch_size: Rows per append batch.
     """
 
     def __init__(
         self,
-        service: Optional[Resource] = None,
-        spreadsheet_id: Optional[str] = None,
-        sheet_name: Optional[str] = None,
-        batch_size: Optional[int] = None,
+        service: Resource | None = None,
+        spreadsheet_id: str | None = None,
+        sheet_name: str | None = None,
+        batch_size: int | None = None,
     ) -> None:
         """Initialize Sheets client.
 
@@ -79,24 +142,6 @@ class SheetsClient:
         self._last_write_time: float = 0
         self._writes_this_minute: int = 0
         self._minute_start_time: float = 0
-
-    def _job_to_row(self, job: JobApplication) -> list[str]:
-        """Convert JobApplication to spreadsheet row values.
-
-        Args:
-            job: JobApplication to convert.
-
-        Returns:
-            List of cell values in column order:
-            [Company Name, Application Status, Role, Date Submitted, Email Link]
-        """
-        return [
-            job.company_name,
-            job.status.value,  # Use enum value for dropdown matching
-            job.role,
-            job.date_submitted,
-            job.email_link,
-        ]
 
     def _wait_for_rate_limit(self) -> None:
         """Wait if necessary to respect rate limits.
@@ -129,210 +174,263 @@ class SheetsClient:
         retry=retry_if_exception_type(HttpError),
         wait=wait_exponential(multiplier=1, min=1, max=64),
         stop=stop_after_attempt(5),
+        reraise=True,
     )
-    def _append_rows_with_retry(self, values: list[list[str]]) -> dict:
-        """Append rows to sheet with rate limit retry.
+    def _execute_with_retry(self, request: object) -> dict:
+        """Execute one request, retrying transient HttpErrors.
 
         Args:
-            values: List of row values to append.
+            request: Built googleapiclient request.
 
         Returns:
             API response dictionary.
 
         Raises:
-            SheetsClientError: If API call fails after retries.
+            SheetsClientError: On non-retryable HttpError.
+            HttpError: When retries are exhausted on transient errors.
         """
         try:
-            range_name = f"{self.sheet_name}!A:E"
-            body = {"values": values}
+            result = request.execute()  # type: ignore[attr-defined]
+        except HttpError as e:
+            if e.resp.status in [429, 500, 503]:
+                raise
+            raise SheetsClientError(f"Sheets request failed: {e}") from e
+        self._last_write_time = time.time()
+        self._writes_this_minute += 1
+        return result
 
+    def _execute(self, request: object) -> dict:
+        """Execute a request with retry and a stable error contract.
+
+        Args:
+            request: Built googleapiclient request.
+
+        Returns:
+            API response dictionary.
+
+        Raises:
+            SheetsClientError: On any API failure, including exhausted retries.
+        """
+        try:
+            return self._execute_with_retry(request)
+        except HttpError as e:
+            raise SheetsClientError(f"Sheets request failed after retries: {e}") from e
+
+    def _read_header_row(self) -> list[str]:
+        """Read the tracker header row (row 1).
+
+        Returns:
+            Header cell values (possibly shorter than TRACKER_HEADERS).
+
+        Raises:
+            SheetsClientError: If the read fails.
+        """
+        last = _column_letter(len(TRACKER_HEADERS) - 1)
+        try:
             result = (
                 self.service.spreadsheets()
                 .values()
-                .append(
-                    spreadsheetId=self.spreadsheet_id,
-                    range=range_name,
-                    valueInputOption="USER_ENTERED",
-                    insertDataOption="INSERT_ROWS",
-                    body=body,
-                )
+                .get(spreadsheetId=self.spreadsheet_id, range=f"{self.sheet_name}!A1:{last}1")
                 .execute()
             )
-
-            # Update rate limit tracking
-            self._last_write_time = time.time()
-            self._writes_this_minute += 1
-
-            return result
         except HttpError as e:
-            if e.resp.status in [429, 500, 503]:
-                # Retry on rate limit or server errors
-                raise
-            raise SheetsClientError(f"Failed to append rows: {e}") from e
+            raise SheetsClientError(f"Failed to read tracker header: {e}") from e
+        values = result.get("values", [])
+        return values[0] if values else []
 
-    def append_row(self, job: JobApplication) -> None:
-        """Append a single job application row to the sheet.
+    def ensure_tracker_tab(self) -> None:
+        """Create the tracker tab with headers if missing; validate if present.
 
-        Args:
-            job: JobApplication to append.
-
-        Raises:
-            SheetsClientError: If append fails.
-        """
-        self._wait_for_rate_limit()
-        row = self._job_to_row(job)
-        self._append_rows_with_retry([row])
-        logger.info(f"Appended row: {job.company_name} - {job.role}")
-
-    def append_rows(self, jobs: list[JobApplication]) -> int:
-        """Append multiple job applications to the sheet.
-
-        Jobs are batched to minimize API calls while respecting rate limits.
-
-        Args:
-            jobs: List of JobApplication objects to append.
-
-        Returns:
-            Number of rows successfully appended.
+        Refuses to touch an existing tab whose header row is neither empty nor
+        exactly the application-tracker layout, so the legacy five-column
+        tracker is never overwritten or extended.
 
         Raises:
-            SheetsClientError: If append fails.
+            SheetsClientError: If metadata/reads fail or the tab layout clashes.
         """
-        if not jobs:
-            return 0
-
-        total_appended = 0
-
-        # Process in batches
-        for i in range(0, len(jobs), self.batch_size):
-            batch = jobs[i : i + self.batch_size]
-            rows = [self._job_to_row(job) for job in batch]
-
+        titles = self._sheet_titles()
+        if self.sheet_name in titles:
+            header = self._read_header_row()
+            nonempty = [cell for cell in header if cell and cell.strip()]
+            if nonempty and header != TRACKER_HEADERS:
+                raise SheetsClientError(
+                    f"Tab '{self.sheet_name}' has an incompatible header row; "
+                    "refusing to write the application tracker there. "
+                    "Use --sheet-name to choose a new tab."
+                )
+            if not nonempty:
+                self.write_headers()
+            return
+        try:
             self._wait_for_rate_limit()
+            self._execute(
+                self.service.spreadsheets().batchUpdate(
+                    spreadsheetId=self.spreadsheet_id,
+                    body={"requests": [{"addSheet": {"properties": {"title": self.sheet_name}}}]},
+                )
+            )
+        except SheetsClientError as e:
+            raise SheetsClientError(f"Failed to create tab {self.sheet_name}: {e}") from e
+        self.write_headers()
+        logger.info(f"Created tracker tab: {self.sheet_name}")
 
-            try:
-                self._append_rows_with_retry(rows)
-                total_appended += len(rows)
-                logger.info(f"Appended batch of {len(rows)} rows ({total_appended}/{len(jobs)})")
-            except SheetsClientError as e:
-                logger.error(f"Failed to append batch: {e}")
-                raise
-
-        return total_appended
-
-    def get_existing_email_links(self) -> set[str]:
-        """Get all existing email links from the sheet.
-
-        Useful for duplicate detection (future enhancement).
+    def _sheet_titles(self) -> list[str]:
+        """Read the spreadsheet's tab titles.
 
         Returns:
-            Set of email links already in the sheet.
+            List of tab titles.
 
         Raises:
-            SheetsClientError: If read fails.
+            SheetsClientError: If metadata read fails.
         """
         try:
-            range_name = f"{self.sheet_name}!E:E"  # Email link column
+            result = (
+                self.service.spreadsheets().get(spreadsheetId=self.spreadsheet_id).execute()
+            )
+        except HttpError as e:
+            raise SheetsClientError(f"Failed to read spreadsheet metadata: {e}") from e
+        return [s.get("properties", {}).get("title", "") for s in result.get("sheets", [])]
+
+    def write_headers(self) -> None:
+        """Write the tracker header row.
+
+        Raises:
+            SheetsClientError: If the write fails.
+        """
+        self._wait_for_rate_limit()
+        self._execute(
+            self.service.spreadsheets().values().update(
+                spreadsheetId=self.spreadsheet_id,
+                range=f"{self.sheet_name}!A1:{_column_letter(len(TRACKER_HEADERS) - 1)}1",
+                valueInputOption="RAW",
+                body={"values": [TRACKER_HEADERS]},
+            )
+        )
+
+    def read_tracker_rows(self) -> list[tuple[int, list[str]]]:
+        """Read all data rows (excluding header) with their physical row indices.
+
+        Returns:
+            ``(1-based row index, row values)`` pairs in sheet order, including
+            blank rows as index-only placeholders so later writes never shift.
+
+        Raises:
+            SheetsClientError: If the read fails.
+        """
+        try:
+            # Rows are written with valueInputOption="RAW" (plain text), so the
+            # default FORMATTED_VALUE read returns them verbatim. Do not pass a
+            # valueRenderOption here unless it is one the API actually accepts.
             result = (
                 self.service.spreadsheets()
                 .values()
                 .get(
                     spreadsheetId=self.spreadsheet_id,
-                    range=range_name,
+                    range=f"{self.sheet_name}!{_TRACKER_RANGE}",
                 )
                 .execute()
             )
-
-            values = result.get("values", [])
-            # Skip header row if present, flatten to set
-            links = {row[0] for row in values[1:] if row}
-            return links
         except HttpError as e:
-            raise SheetsClientError(f"Failed to read email links: {e}") from e
+            raise SheetsClientError(f"Failed to read tracker rows: {e}") from e
+        values = result.get("values", [])
+        return [(i, row) for i, row in enumerate(values[1:], start=2)]
 
-    def get_existing_applications(self) -> dict[tuple[str, str], tuple[int, ApplicationStatus, str]]:
-        """Get all existing applications from the sheet for deduplication.
+    def get_tracked_applications(self) -> dict[str, tuple[int, list[str]]]:
+        """Index existing tracker rows by Application ID.
 
         Returns:
-            Dict mapping (normalized_company, normalized_role) to (row_index, status, email_link).
+            Mapping of application_id to (1-based row index, row values).
 
         Raises:
-            SheetsClientError: If read fails.
+            SheetsClientError: If the read fails.
         """
-        from lazy_email.models.email import normalize_company_name, normalize_role
+        tracked: dict[str, tuple[int, list[str]]] = {}
+        for row_index, row in self.read_tracker_rows():
+            padded = row + [""] * (len(TRACKER_HEADERS) - len(row))
+            app_id = padded[APP_ID_COL].strip()
+            if app_id:
+                tracked[app_id] = (row_index, padded)
+        return tracked
 
-        try:
-            range_name = f"{self.sheet_name}!A:E"
-            result = (
-                self.service.spreadsheets()
-                .values()
-                .get(spreadsheetId=self.spreadsheet_id, range=range_name)
-                .execute()
-            )
+    def sync_applications(self, applications: Sequence[Application]) -> dict[str, int]:
+        """Project persistent applications onto the tracker tab in place.
 
-            values = result.get("values", [])
-            existing: dict[tuple[str, str], tuple[int, ApplicationStatus, str]] = {}
-
-            # Skip header row, process data rows
-            for i, row in enumerate(values[1:], start=2):  # Row 2 is first data row
-                if len(row) >= 3:
-                    company = row[0] if len(row) > 0 else ""
-                    status_str = row[1] if len(row) > 1 else "N/A"
-                    role = row[2] if len(row) > 2 else ""
-                    email_link = row[4] if len(row) > 4 else ""
-
-                    # Parse status
-                    try:
-                        status = ApplicationStatus(status_str)
-                    except ValueError:
-                        status = ApplicationStatus.NA
-
-                    # Create normalized key
-                    key = (normalize_company_name(company), normalize_role(role))
-                    if key[0] and key[1]:  # Only add if both company and role exist
-                        existing[key] = (i, status, email_link)
-
-            return existing
-        except HttpError as e:
-            raise SheetsClientError(f"Failed to read existing applications: {e}") from e
-
-    def update_row(self, row_index: int, status: ApplicationStatus, email_link: str) -> None:
-        """Update an existing row's status and email link.
+        Rows are updated when their content differs in any column and appended
+        only for application IDs not present on the tab. A repeated projection
+        of unchanged state writes nothing. Rows on the tab whose application ID
+        is absent from the store are reported as ``orphaned`` and never deleted
+        automatically.
 
         Args:
-            row_index: The 1-based row index in the sheet.
-            status: New application status.
-            email_link: New email link (to the most recent email).
+            applications: Current application entities from the store.
+
+        Returns:
+            Dict with counts ``updated``, ``appended``, ``unchanged``, ``orphaned``.
 
         Raises:
-            SheetsClientError: If update fails.
+            SheetsClientError: If a read or write fails.
         """
-        try:
+        self.ensure_tracker_tab()
+        tracked = self.get_tracked_applications()
+
+        updates: list[tuple[int, list[str]]] = []
+        new_rows: list[list[str]] = []
+        unchanged = 0
+
+        for app in applications:
+            row = application_to_row(app)
+            existing = tracked.get(app.application_id)
+            if existing is None:
+                new_rows.append(row)
+                continue
+            row_index, old_row = existing
+            # Any column difference rewrites the row; the projection is the source
+            # of truth for the whole row, not just status and timestamp.
+            if old_row == row:
+                unchanged += 1
+                continue
+            updates.append((row_index, row))
+
+        for row_index, row in updates:
             self._wait_for_rate_limit()
+            self._execute(
+                self.service.spreadsheets().values().update(
+                    spreadsheetId=self.spreadsheet_id,
+                    range=f"{self.sheet_name}!A{row_index}:{_column_letter(len(row) - 1)}{row_index}",
+                    valueInputOption="RAW",
+                    body={"values": [row]},
+                )
+            )
+            logger.info(f"Updated application row {row_index}: {row[APP_ID_COL]}")
 
-            # Update status (column B) and email link (column E)
-            range_name = f"{self.sheet_name}!B{row_index}"
-            self.service.spreadsheets().values().update(
-                spreadsheetId=self.spreadsheet_id,
-                range=range_name,
-                valueInputOption="USER_ENTERED",
-                body={"values": [[status.value]]},
-            ).execute()
+        for i in range(0, len(new_rows), self.batch_size):
+            batch = new_rows[i : i + self.batch_size]
+            self._wait_for_rate_limit()
+            self._execute(
+                self.service.spreadsheets().values().append(
+                    spreadsheetId=self.spreadsheet_id,
+                    range=f"{self.sheet_name}!A:{_column_letter(len(TRACKER_HEADERS) - 1)}",
+                    valueInputOption="RAW",
+                    insertDataOption="INSERT_ROWS",
+                    body={"values": batch},
+                )
+            )
+            logger.info(f"Appended {len(batch)} application rows")
 
-            range_name = f"{self.sheet_name}!E{row_index}"
-            self.service.spreadsheets().values().update(
-                spreadsheetId=self.spreadsheet_id,
-                range=range_name,
-                valueInputOption="USER_ENTERED",
-                body={"values": [[email_link]]},
-            ).execute()
+        known_ids = {app.application_id for app in applications}
+        orphaned = [app_id for app_id in tracked if app_id not in known_ids]
+        for app_id in orphaned:
+            logger.warning(
+                "Tracker row for application %s is not in the store; left untouched for review",
+                app_id,
+            )
 
-            self._last_write_time = time.time()
-            self._writes_this_minute += 2
-
-            logger.info(f"Updated row {row_index}: status={status.value}")
-        except HttpError as e:
-            raise SheetsClientError(f"Failed to update row {row_index}: {e}") from e
+        return {
+            "updated": len(updates),
+            "appended": len(new_rows),
+            "unchanged": unchanged,
+            "orphaned": len(orphaned),
+        }
 
     def verify_connection(self) -> bool:
         """Verify connection to the spreadsheet.
@@ -358,17 +456,6 @@ class SheetsClient:
             )
             title = result.get("properties", {}).get("title", "Unknown")
             print(f"✓ Connected to spreadsheet: {title}")
-
-            # Verify sheet tab exists
-            sheets = result.get("sheets", [])
-            sheet_names = [s.get("properties", {}).get("title") for s in sheets]
-
-            if self.sheet_name not in sheet_names:
-                print(f"⚠ Sheet tab '{self.sheet_name}' not found.")
-                print(f"Available tabs: {', '.join(sheet_names)}")
-                return False
-
-            print(f"✓ Found sheet tab: {self.sheet_name}")
             return True
         except HttpError as e:
             if e.resp.status == 404:
@@ -408,7 +495,7 @@ class SheetsClient:
         except HttpError as e:
             raise SheetsClientError(f"Failed to get row count: {e}") from e
 
-    def rename_spreadsheet(self, date_suffix: Optional[str] = None) -> None:
+    def rename_spreadsheet(self, date_suffix: str | None = None) -> None:
         """Rename the spreadsheet by appending a date suffix to the title.
 
         Args:
@@ -418,7 +505,7 @@ class SheetsClient:
             SheetsClientError: If rename fails.
         """
         if date_suffix is None:
-            date_suffix = datetime.now().strftime("%m/%d/%Y")
+            date_suffix = datetime.now(timezone.utc).strftime("%m/%d/%Y")
 
         try:
             # Get current title
@@ -431,7 +518,6 @@ class SheetsClient:
 
             # Append date suffix (avoid duplicating if already has a date)
             # Check if title already ends with a date pattern
-            import re
             if re.search(r" - \d{2}/\d{2}/\d{4}$", current_title):
                 # Replace existing date
                 new_title = re.sub(r" - \d{2}/\d{2}/\d{4}$", f" - {date_suffix}", current_title)
