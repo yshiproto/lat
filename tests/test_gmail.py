@@ -325,3 +325,29 @@ class TestGmailClientIntegration:
         assert len(emails) == 2
         assert all(isinstance(email, EmailMessage) for email in emails)
         assert all(email.message_id in ["abc123def456", "xyz789"] for email in emails)
+
+
+def test_indeed_receipt_names_the_employer_from_html() -> None:
+    """Indeed's plain-text part omits the company that its HTML part names."""
+
+    def part(mime_type: str, text: str) -> dict[str, Any]:
+        data = base64.urlsafe_b64encode(text.encode()).decode()
+        return {"mimeType": mime_type, "body": {"data": data}}
+
+    message = {
+        "id": "indeed1", "threadId": "indeed1", "internalDate": "1768000000000",
+        "payload": {
+            "headers": [
+                {"name": "From", "value": "Indeed Apply <indeedapply@indeed.com>"},
+                {"name": "Subject", "value": "Indeed Application: Software Engineer Intern"},
+                {"name": "Date", "value": "Fri, 09 Jan 2026 12:00:00 +0000"},
+            ],
+            "parts": [
+                part("text/plain", "Your application has been submitted. Good luck!"),
+                part("text/html", "<p>The following items were sent to <b>Acme &amp; Sons, LLC</b>."
+                                  " Good luck!</p>"),
+            ],
+        },
+    }
+    email = GmailClient(service=Mock())._parse_message_to_email(message)
+    assert email.content.endswith("Employer: Acme & Sons, LLC")

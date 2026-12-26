@@ -1271,3 +1271,136 @@ def test_employer_is_named_from_the_sender(sender: str, subject: str, company: s
     decision = JobApplicationExtractor(rules_only=True).extract_from_email(email)
     assert decision.event is not None
     assert decision.event.employer == company
+
+
+@pytest.mark.parametrize("content", [
+    "Thank you for your interest. Your application for the Software Engineer Intern is currently under review.",
+    "You have successfully submitted your application for the Software Engineer Intern role. Interviews are "
+    "planned to take place anywhere from 60 to 120 days after assessments are completed.",
+    "Thank you for applying for the Software Engineer Intern role. If your application stands out, you'll "
+    "receive an invitation to complete an online assessment. The results help determine who will be invited "
+    "to interviews with the team.",
+    "Thank you for applying for the Software Engineer Intern role. Selected candidates will be invited to "
+    "complete an online assessment.",
+    "Your recruiter has some questions about your application for the Software Engineer Intern role.",
+])
+def test_confirmations_are_not_later_stages(store: ApplicationStore, content: str) -> None:
+    """Review notices, forms, and process outlines leave an application merely submitted."""
+    _ingest_all(store, _email("receipt", subject="Your application to Acme", content=content,
+                              sender="Acme Recruiting <jobs@acme.example>"))
+    (application,) = store.applications()
+    assert application.role == "Software Engineer Intern"
+    assert application.current_status == ApplicationStatus.SUBMITTED
+
+
+def test_real_assessment_invitation_still_advances(store: ApplicationStore) -> None:
+    """The stricter wording rules must keep genuine invitations."""
+    _ingest_all(store, _email(
+        "invite", subject="Next steps with Acme", sender="Acme Recruiting <jobs@acme.example>",
+        content="Thank you for applying for the Software Engineer Intern role. We would like to invite "
+                "you to complete an online assessment within 7 days.",
+    ))
+    (application,) = store.applications()
+    assert application.current_status == ApplicationStatus.ASSESSMENT
+
+
+def test_status_points_to_the_email_that_set_it(store: ApplicationStore) -> None:
+    """An assessment receipt after an interview invite must not be offered as its proof."""
+    _ingest_all(
+        store, _email("receipt", 0, thread="r", **_RECEIPT), _email("invite", 5, thread="i", **_INTERVIEW),
+        _email("assessed", 7, thread="a", subject="Thanks for taking the Acme assessment",
+               content="Thank you for completing the assessment for the Software Engineer Intern role."),
+    )
+    (application,) = store.applications()
+    assert application.source_message_ids[-1] == "assessed"
+    assert application.status_message_id == "invite"
+
+
+def test_threaded_receipts_for_variant_titles_stay_separate(store: ApplicationStore) -> None:
+    """Gmail threads identical receipts, but each names its own job."""
+    _ingest_all(store, *(
+        _email(f"receipt-{index}", index, thread="shared", subject="Thank you for applying to Acme",
+               content=f"Your application has been received for {title}. We will review it soon.")
+        for index, title in enumerate(("Software Engineer, Intern", "Software Engineer, Thrive Intern"))
+    ))
+    assert {app.role for app in store.applications()} == {
+        "Software Engineer, Intern", "Software Engineer, Thrive Intern",
+    }
+
+
+def _receipt(message_id: str, day: int) -> EmailMessage:
+    return _email(message_id, day, thread=message_id, subject="Thank you for applying to Acme",
+                  content="Thanks for applying to Acme. If your application seems like a good fit "
+                          "for the position we will contact you soon.")
+
+
+def _rejection(message_id: str, day: int, role: str) -> EmailMessage:
+    return _email(message_id, day, thread=message_id, subject="Acme Application Update",
+                  content=f"Thank you for your interest in the {role} position at Acme. "
+                          "We have decided not to move forward with your application.")
+
+
+def test_untitled_receipts_merge_until_mail_tells_them_apart(store: ApplicationStore) -> None:
+    """Receipts naming no job are one application until later mail names two."""
+    _ingest_all(store, _receipt("one", 0), _receipt("two", 10))
+    (application,) = store.applications()
+    assert application.role is None
+    assert len(application.source_message_ids) == 2
+
+    _ingest_all(store, _rejection("no-dev", 1, "Software Developer Intern"),
+                _rejection("no-platform", 15, "Platform Engineer Intern"))
+    assert {app.role: app.source_message_ids for app in store.applications()} == {
+        "Software Developer Intern": ["one", "no-dev"],
+        "Platform Engineer Intern": ["two", "no-platform"],
+    }
+
+
+def test_untitled_receipt_after_a_rejection_is_a_new_application(store: ApplicationStore) -> None:
+    """Applying again after a decision must not vanish into the decided application."""
+    _ingest_all(store, _receipt("first", 0), _rejection("no", 12, "Software Developer Intern"),
+                _receipt("again", 50))
+    assert sorted(app.current_status.value for app in store.applications()) == [
+        "REJECTED", "SUBMITTED",
+    ]
+
+
+def test_untitled_assessment_joins_the_latest_application(store: ApplicationStore) -> None:
+    """An assessment names no job but follows the application it tests for."""
+    _ingest_all(
+        store, _email("older", 0, thread="o", subject="Thank you for applying to Acme",
+                      content="We received your application for the Data Analyst Intern role at Acme."),
+        _email("newer", 20, thread="n", **_RECEIPT),
+        _email("test", 24, thread="t", subject="Your Acme HackerRank Invitation",
+               sender="Acme Hiring Team <support@hackerrankforwork.com>",
+               content="We would like to invite you to complete an online assessment."),
+    )
+    assert {app.role: app.current_status for app in store.applications()} == {
+        "Data Analyst Intern": ApplicationStatus.SUBMITTED,
+        "Software Engineer Intern": ApplicationStatus.ASSESSMENT,
+    }
+
+
+@pytest.mark.parametrize(("subject", "content", "status"), [
+    ("You are invited to an On-Demand Interview with Acme",
+     "You are invited to complete an on-demand interview for the Software Engineer Intern role.",
+     ApplicationStatus.ASSESSMENT),
+    ("Interview with Acme", "You are invited to interview for the Software Engineer Intern role "
+     "with two of our engineers.", ApplicationStatus.INTERVIEW),
+    ("Acme Application Update", "Thanks for applying for the Software Engineer Intern role. We've "
+     "reviewed your application and at this time we don't have a match.", ApplicationStatus.REJECTED),
+    ("Thank you for applying to Acme", "We are no longer hiring for 2026 Software Engineer Interns "
+     "at this time. If you applied for additional roles, we will reach out separately.",
+     ApplicationStatus.REJECTED),
+    ("Update on your Acme application", "We will not be moving forward with your application for the "
+     "role Software Engineer Intern (Ads) - 2027 Summer .\u200bIf you're in the process of other "
+     "applications at Acme, stay tuned.", ApplicationStatus.REJECTED),
+])
+def test_outcome_wording(
+    store: ApplicationStore, subject: str, content: str, status: ApplicationStatus,
+) -> None:
+    """Recorded interviews are assessments, and soft rejections are rejections."""
+    _ingest_all(store, _email("mail", subject=subject, content=content,
+                              sender="Acme Recruiting <jobs@acme.example>"))
+    (application,) = store.applications()
+    assert application.current_status == status
+    assert application.role is not None and "Software Engineer Intern" in application.role

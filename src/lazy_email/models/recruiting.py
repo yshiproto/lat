@@ -105,6 +105,9 @@ COMPANY_ALIASES: dict[str, str] = {
     "ngc": "Northrop Grumman",
     "att": "AT&T",
     "rivianautomotive": "Rivian",
+    "andurilindustries": "Anduril",
+    "skhynixmemorysolutionsamerica": "SK hynix",
+    "deltaairlines": "Delta",
     "goldmansachs": "Goldman Sachs",
     "pncbank": "PNC",
     "truistbank": "Truist",
@@ -153,6 +156,7 @@ def normalized_role(name: str) -> str:
         return ""
     normalized = normalized.replace("c++", " cpp ").replace("c#", " csharp ")
     normalized = re.sub(r"\bswe\b", "software engineer", normalized)
+    normalized = re.sub(r"\bse intern\b", "software engineer intern", normalized)
     normalized = re.sub(r"\bsde\b", "software development engineer", normalized)
     normalized = re.sub(r"\bdev engineer\b", "development engineer", normalized)
     normalized = re.sub(r"\bsoftware engineering\b", "software engineer", normalized)
@@ -272,6 +276,7 @@ class Application(_RecruitingModel):
     last_updated: datetime
     latest_event: EventType
     source_message_ids: list[Identifier] = Field(default_factory=list, strict=True)
+    status_message_id: Identifier | None = None
     confidence: Confidence = 0.0
     review_required: bool = Field(default=False, strict=True)
 

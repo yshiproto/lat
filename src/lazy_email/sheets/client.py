@@ -533,11 +533,12 @@ class SheetsClient:
         for app_id in [app_id for app_id in tracked if app_id not in current]:
             row_index, row = tracked[app_id]
             sources = [part for part in str(row[SOURCES_COL]).split(", ") if part]
-            successors = {owners.get(source) for source in sources}
-            if not successors or None in successors:
+            # An email that no longer identifies any application does not keep the row.
+            successors = [owners[source] for source in sources if source in owners]
+            if not successors:
                 continue
             del tracked[app_id]
-            successor = owners[sources[0]]
+            successor = successors[0]
             if successor in tracked:
                 redundant.append(row_index)
             else:

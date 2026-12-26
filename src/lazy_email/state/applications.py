@@ -38,6 +38,7 @@ MATCH_MARGIN = 0.12
 SOLE_EMPLOYER_AUDIT_CONFIDENCE = 0.70
 ROLE_MATCH_WINDOW = timedelta(days=180)
 CYCLE_WINDOW = timedelta(days=270)
+ASSESSMENT_WINDOW = timedelta(days=60)
 IDENTIFIED_CYCLE_WINDOW = timedelta(days=366)
 NEW_CYCLE_AFTER_TERMINAL = timedelta(days=30)
 #: Messages about an application already in progress; they often omit its title.
@@ -57,8 +58,9 @@ TERMINAL_STATUSES = frozenset(
 EVENT_STATUS: dict[EventType, ApplicationStatus] = {
     EventType.APPLICATION_SUBMITTED: ApplicationStatus.SUBMITTED,
     EventType.APPLICATION_RECEIVED: ApplicationStatus.SUBMITTED,
-    EventType.SCREENING: ApplicationStatus.RECRUITER_SCREEN,
-    EventType.QUESTIONNAIRE: ApplicationStatus.ASSESSMENT,
+    # Being under review, or asked to fill in a form, is not progress to a new stage.
+    EventType.SCREENING: ApplicationStatus.SUBMITTED,
+    EventType.QUESTIONNAIRE: ApplicationStatus.SUBMITTED,
     EventType.ASSESSMENT_INVITED: ApplicationStatus.ASSESSMENT,
     EventType.ASSESSMENT_COMPLETED: ApplicationStatus.ASSESSMENT,
     EventType.RECRUITER_SCREEN_INVITED: ApplicationStatus.RECRUITER_SCREEN,
@@ -85,6 +87,8 @@ STATUS_RANK: dict[ApplicationStatus, int] = {
     ApplicationStatus.OFFER: 6,
 }
 _CYCLE_TOKENS = re.compile(r"\b(?:20\d{2}|spring|summer|fall|autumn|winter)\b")
+#: Employers add or drop the country freely; it does not distinguish two jobs.
+_COUNTRY_TOKENS = frozenset({"us", "usa"})
 _GENERIC_ROLE_TOKENS = frozenset(
     {"intern", "internship", "recruiter", "general", "opportunities", "position",
      "role", "job", "program", "student"}
@@ -106,6 +110,15 @@ def _company_key(value: str | None) -> str:
     return canonical_company(value or "").casefold()
 
 
+def _same_words(first: set[str], second: set[str]) -> bool:
+    """Treat a one-letter slip in a long word ("Fransisco") as the same word."""
+    left, right = sorted(first - second), sorted(second - first)
+    return len(left) == len(right) and all(
+        len(a) == len(b) >= 8 and sum(x != y for x, y in zip(a, b, strict=True)) == 1
+        for a, b in zip(left, right, strict=True)
+    )
+
+
 def _role_relation(left: str | None, right: str | None) -> str:
     """Return exact/compatible/unknown/conflict without collapsing role tracks.
 
@@ -124,17 +137,21 @@ def _role_relation(left: str | None, right: str | None) -> str:
     for pattern in (r"20\d{2}", r"spring|summer|fall|autumn|winter"):
         first_parts = {token for token in first_cycles if re.fullmatch(pattern, token)}
         second_parts = {token for token in second_cycles if re.fullmatch(pattern, token)}
-        if first_parts and second_parts and first_parts != second_parts:
+        # "2026/2027" overlaps "2027"; only disjoint cycles contradict each other.
+        if first_parts and second_parts and not first_parts & second_parts:
             return "conflict"
-    first_base = set(_CYCLE_TOKENS.sub("", first).split())
-    second_base = set(_CYCLE_TOKENS.sub("", second).split())
+    first_base = set(_CYCLE_TOKENS.sub("", first).split()) - _COUNTRY_TOKENS
+    second_base = set(_CYCLE_TOKENS.sub("", second).split()) - _COUNTRY_TOKENS
+    # "2027 Summer Internship" names no job, so it can neither match nor contradict one.
+    if not first_base - _GENERIC_ROLE_TOKENS or not second_base - _GENERIC_ROLE_TOKENS:
+        return "unknown"
     # A refinement (missing cycle, reordered tokens, location qualifier) is
     # compatible; keyless submission receipts with a merely compatible title
     # are kept apart by _match so a variant title seeds its own application.
     if first_base and second_base and (first_base <= second_base
                                        or second_base <= first_base):
         return "compatible"
-    return "compatible" if first_base == second_base else "conflict"
+    return "compatible" if _same_words(first_base, second_base) else "conflict"
 
 
 def _has_identity(event: RecruitingEvent) -> bool:
@@ -172,7 +189,12 @@ class _Group:
         values: list[str] = [getattr(event, attribute) for event in sources
                             if getattr(event, attribute)]
         if attribute == "role" and values:
-            return max(values, key=lambda value: len(normalized_role(value).split()))
+            def specificity(value: str) -> tuple[int, int]:
+                tokens = normalized_role(value).split()
+                named = set(_CYCLE_TOKENS.sub("", " ".join(tokens)).split())
+                return len(named - _GENERIC_ROLE_TOKENS), len(tokens)
+
+            return max(values, key=specificity)
         return values[0] if values else None
 
     def has_thread(self, thread_id: str | None) -> bool:
@@ -595,20 +617,29 @@ class ApplicationStore:
         } and not (sole_candidate and not _has_identity(event))):
             reviews[event.message_id] = _Review("No sufficiently evidenced application match", candidates)
             return
-        if (not _has_identity(event) and sole_candidate and event.event_type in SUBMISSION_EVENTS
-                and all(source.event_type not in SUBMISSION_EVENTS
-                        and source.received_at >= event.received_at
-                        for source in plausible[0].events)):
-            # An untitled receipt followed only by later stages is their missing start.
-            cls._join(event, plausible[0], "sole_employer", matched)
-            return
-        if not _has_identity(event) and candidates:
+        untitled_receipt = (not _has_identity(event)
+                            and event.event_type in SUBMISSION_EVENTS)
+        if untitled_receipt:
+            home = cls._receipt_home(event, candidates)
+            if home is not None:
+                cls._join(event, home, "untitled_receipt", matched)
+                return
+        if not _has_identity(event) and event.event_type in {
+            EventType.ASSESSMENT_INVITED, EventType.ASSESSMENT_COMPLETED,
+        }:
+            still_open = cls._open_at(event, candidates, ASSESSMENT_WINDOW)
+            if still_open:
+                # Assessments follow promptly, so the latest activity is what they test for.
+                cls._join(event, min(still_open, key=lambda entry: entry[0])[1],
+                          "latest_activity", matched)
+                return
+        if not _has_identity(event) and candidates and not untitled_receipt:
             # A status without a role or identifier can join a sole employer
             # only when the normal matcher finds no conflict or cycle gap.
             # A new submission or a second application needs more evidence.
             # The score is an audit label only: it never passes the scored
             # gate, which this branch reaches only when that gate is empty.
-            if (event.event_type not in SUBMISSION_EVENTS and sole_candidate
+            if (sole_candidate
                     and min(source.received_at for source in plausible[0].events)
                     <= event.received_at):
                 cls._join(event, plausible[0], "sole_employer", matched)
@@ -628,6 +659,47 @@ class ApplicationStore:
         groups.append(group)
         by_company.setdefault(_company_key(group.company), []).append(group)
         logger.debug("[MATCH] created application=%s message=%s", group.application_id, event.message_id)
+
+    @classmethod
+    def _receipt_home(cls, event: RecruitingEvent, groups: list[_Group]) -> _Group | None:
+        """Choose the application a receipt that names no job most likely confirms.
+
+        Titled mail is grouped first, so what is known about the employer decides:
+        a receipt starts the next application that lacks one, and otherwise repeats
+        an application still open at that time. Untitled applications come first
+        because nothing contradicts them. With neither, the receipt is a new one.
+        """
+        when = event.received_at
+        unstarted = [
+            (min(source.received_at for source in group.events), group) for group in groups
+            if not any(source.event_type in SUBMISSION_EVENTS for source in group.events)
+        ]
+        unstarted = [(first, group) for first, group in unstarted
+                     if timedelta(0) <= first - when <= ROLE_MATCH_WINDOW]
+        if unstarted:
+            return min(unstarted, key=lambda entry: entry[0])[1]
+        still_open = cls._open_at(event, groups, ROLE_MATCH_WINDOW)
+        if still_open:
+            return min(still_open, key=lambda entry: (entry[1].identity("role") is not None,
+                                                      entry[0]))[1]
+        return None
+
+    @classmethod
+    def _open_at(cls, event: RecruitingEvent, groups: list[_Group],
+                 window: timedelta) -> list[tuple[timedelta, _Group]]:
+        """List applications undecided when an event arrived, with their idle time."""
+        result: list[tuple[timedelta, _Group]] = []
+        for group in groups:
+            earlier = [source for source in sorted(group.events, key=_event_key)
+                       if source.received_at <= event.received_at]
+            status = ApplicationStatus.UNKNOWN
+            for source in earlier:
+                status = cls._next_status(status, source)
+            if earlier and status not in TERMINAL_STATUSES:
+                idle = event.received_at - earlier[-1].received_at
+                if idle <= window:
+                    result.append((idle, group))
+        return result
 
     @staticmethod
     def _join(event: RecruitingEvent, group: _Group, source: str,
@@ -719,13 +791,12 @@ class ApplicationStore:
             return 0.0, False, None
         if not (req or ats or thread) and distance > ROLE_MATCH_WINDOW:
             return 0.0, False, None
+        # A fresh receipt naming a variant title is evidence of a new application
+        # unless a job key ties it to the earlier one, even in a shared thread:
+        # Gmail threads identical receipts for different jobs together.
+        if event.event_type in SUBMISSION_EVENTS and not (req or ats) and relation == "compatible":
+            return 0.0, False, None
         if event.event_type in SUBMISSION_EVENTS and not (req or ats or thread):
-            # A fresh receipt naming a variant title is evidence of a new
-            # application unless a job key ties it to the earlier one: only
-            # the identical title (reordered tokens or a missing cycle) can
-            # carry a compatible-only relation through the role path.
-            if relation == "compatible":
-                return 0.0, False, None
             terminal_dates = [source.received_at for source in group.events
                               if EVENT_STATUS.get(source.event_type) in TERMINAL_STATUSES
                               and source.received_at < event.received_at]
@@ -749,6 +820,7 @@ class ApplicationStore:
         events = sorted(group.events, key=_event_key)
         status = ApplicationStatus.UNKNOWN
         applied: datetime | None = None
+        status_message_id: str | None = None
         for event in events:
             if event.event_type in SUBMISSION_EVENTS and applied is None:
                 applied = event.received_at
@@ -760,6 +832,7 @@ class ApplicationStore:
             if advanced != status:
                 logger.debug("[STATE] application=%s %s -> %s", group.application_id, status.value, advanced.value)
                 status = advanced
+                status_message_id = event.message_id
         confidence = min(
             min(classifications[event.message_id], event.employer_confidence, event.event_confidence)
             for event in events
@@ -777,6 +850,7 @@ class ApplicationStore:
             last_updated=events[-1].received_at,
             latest_event=events[-1].event_type,
             source_message_ids=[event.message_id for event in events],
+            status_message_id=status_message_id,
             confidence=confidence,
             review_required=any(event.message_id in reviews for event in events),
         )

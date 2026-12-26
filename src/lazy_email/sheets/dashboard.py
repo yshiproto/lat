@@ -205,7 +205,9 @@ def _draw_table(
         return row + 1
     canvas.height(row, 30, len(shown))
     for app in shown:
-        link = app.source_message_ids[-1] if app.source_message_ids else None
+        # Open the email behind the shown status; later mail may be about an earlier step.
+        latest = app.source_message_ids[-1] if app.source_message_ids else None
+        link = app.status_message_id or latest
         values: tuple[tuple[CellValue, dict[str, Any]], ...] = (
             (app.company, cell_format(bold=True, borders=rule)),
             (app.role or "—", cell_format(borders=rule)),

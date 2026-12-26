@@ -385,6 +385,17 @@ class TestSyncApplications:
         }
         assert sheets.grid("Applications")[1:] == [application_to_row(renamed)]
 
+    def test_split_application_drops_the_old_row(self, sheets: FakeSheets) -> None:
+        """When one application becomes two, the combined row is not left behind."""
+        _sync(sheets, _application(application_id="old", source_message_ids=["m0", "m1", "m2"]))
+        first = _application(application_id="app-1", source_message_ids=["m1"])
+        second = _application(application_id="app-2", source_message_ids=["m2"])
+
+        assert _sync(sheets, first, second)["orphaned"] == 0
+        assert sheets.grid("Applications")[1:] == [
+            application_to_row(first), application_to_row(second),
+        ]
+
     def test_merged_applications_drop_the_redundant_row(self, sheets: FakeSheets) -> None:
         """When two applications turn out to be one, only the surviving row remains."""
         first = _application(application_id="app-1", source_message_ids=["m1"])

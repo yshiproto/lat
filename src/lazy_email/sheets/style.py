@@ -42,9 +42,13 @@ _SHEETS_EPOCH = datetime(1899, 12, 30, tzinfo=timezone.utc)
 CellValue = str | float
 
 
+#: Wording for stored values whose own name would mislead a reader.
+_LABELS = {"SCREENING": "Under review", "QUESTIONNAIRE": "Form requested"}
+
+
 def label(value: Enum) -> str:
     """Turn an enum such as ``RECRUITER_SCREEN`` into ``Recruiter screen``."""
-    return str(value.value).replace("_", " ").capitalize()
+    return _LABELS.get(value.value) or str(value.value).replace("_", " ").capitalize()
 
 
 def serial(moment: datetime) -> float:

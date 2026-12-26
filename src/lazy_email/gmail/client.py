@@ -6,8 +6,10 @@ rate limit handling.
 """
 
 import base64
+import re
 import time
 from datetime import datetime, timezone
+from html import unescape
 from typing import Any
 
 from googleapiclient.discovery import Resource
@@ -115,14 +117,37 @@ def _extract_text_from_payload(payload: dict[str, Any]) -> str:
                     # Basic HTML stripping (could be improved with BeautifulSoup)
                     html = base64.urlsafe_b64decode(data).decode("utf-8", errors="ignore")
                     # Simple HTML tag removal
-                    import re
-
                     text = re.sub(r"<[^>]+>", "", html)
                     return text.strip()
                 except Exception:
                     continue
 
     return ""
+
+
+def _indeed_employer(payload: dict[str, Any]) -> str | None:
+    """Read the employer from an Indeed Apply receipt.
+
+    Indeed names the company only in the HTML part; its plain-text part, which is
+    what every other sender is read from, omits it.
+
+    Args:
+        payload: Email payload from Gmail API.
+
+    Returns:
+        The company the application was sent to, or None if not stated.
+    """
+    for part in payload.get("parts", []):
+        nested = _indeed_employer(part)
+        if nested:
+            return nested
+    data = payload.get("body", {}).get("data")
+    if payload.get("mimeType") != "text/html" or not data:
+        return None
+    html = base64.urlsafe_b64decode(data).decode("utf-8", errors="ignore")
+    text = " ".join(unescape(re.sub(r"<[^>]+>", " ", html)).split())
+    match = re.search(r"following items were sent to (.{2,80}?)\s*\. Good luck", text)
+    return match.group(1) if match else None
 
 
 class GmailClient:
@@ -311,6 +336,10 @@ class GmailClient:
 
             # Extract email content
             content = _extract_text_from_payload(message["payload"])
+            if "indeedapply@indeed.com" in sender:
+                employer = _indeed_employer(message["payload"])
+                if employer:
+                    content += f"\nEmployer: {employer}"
 
             # Build Gmail link
             email_link = f"https://mail.google.com/mail/u/0/#inbox/{message_id}"
