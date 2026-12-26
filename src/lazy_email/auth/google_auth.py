@@ -2,11 +2,11 @@
 
 Authentication is split into two distinct flows:
 
-- ``lazy-email login`` — runs the OAuth browser consent flow and persists a
+- ``lat login`` — runs the OAuth browser consent flow and persists a
   token to the platform config directory.
 - ``get_credentials()`` — loads the persisted token (raises
   :class:`AuthenticationError` when the token is absent, directing the user
-  to run ``lazy-email setup`` or ``lazy-email login`` first).
+  to run ``lat setup`` or ``lat login`` first).
 
 The OAuth credentials file is resolved in this order:
 
@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Optional
 
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
@@ -67,7 +66,7 @@ def _get_credentials_path() -> Path:
 
     raise AuthenticationError(
         "Google OAuth credentials not found.\n"
-        "Run 'lazy-email setup' to configure the tool, or place credentials.json "
+        "Run 'lat setup' to configure the tool, or place credentials.json "
         "in the current directory (or set CREDENTIALS_PATH)."
     )
 
@@ -93,7 +92,7 @@ def _migrate_legacy_token() -> None:
         legacy.rename(new_path)
 
 
-def _load_existing_token() -> Optional[Credentials]:
+def _load_existing_token() -> Credentials | None:
     """Load credentials from the token file if it exists."""
     token_path = _get_token_file_path()
     if not token_path.exists():
@@ -145,7 +144,7 @@ def _save_credentials(creds: Credentials) -> None:
 def run_login_flow(reauth: bool = False) -> None:
     """Run the browser-based OAuth login flow.
 
-    Called by ``lazy-email login`` and ``lazy-email setup``. On success the
+    Called by ``lat login`` and ``lat setup``. On success the
     token is saved to the platform config directory so subsequent
     :func:`get_credentials` calls succeed without user interaction.
 
@@ -177,7 +176,7 @@ def get_credentials() -> Credentials:
 
     Loads the saved token and refreshes it if expired. Raises
     :class:`AuthenticationError` when no token is present — the caller should
-    direct the user to run ``lazy-email setup`` or ``lazy-email login``.
+    direct the user to run ``lat setup`` or ``lat login``.
 
     Returns:
         A valid :class:`Credentials` object.
@@ -196,7 +195,7 @@ def get_credentials() -> Credentials:
             _save_credentials(creds)
         else:
             raise AuthenticationError(
-                "Not authenticated. Run 'lazy-email setup' or 'lazy-email login' "
+                "Not authenticated. Run 'lat setup' or 'lat login' "
                 "to authenticate."
             )
 

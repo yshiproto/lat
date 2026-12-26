@@ -18,10 +18,6 @@ from lazy_email.gmail.client import (
 from lazy_email.models.email import EmailMessage
 
 if TYPE_CHECKING:
-    from _pytest.capture import CaptureFixture
-    from _pytest.fixtures import FixtureRequest
-    from _pytest.logging import LogCaptureFixture
-    from _pytest.monkeypatch import MonkeyPatch
     from pytest_mock.plugin import MockerFixture
 
 
@@ -187,13 +183,13 @@ class TestGmailClient:
         """Test building query for primary inbox only."""
         client = GmailClient(service=Mock())
         query = client._build_query()
-        assert query == "category:primary"
+        assert query == "{category:primary category:updates in:sent}"
 
     def test_build_query_with_since_date(self) -> None:
         """Test building query with since date filter."""
         client = GmailClient(service=Mock())
         query = client._build_query(since_date="2025-12-01")
-        assert query == "category:primary after:2025/12/01"
+        assert query == "{category:primary category:updates in:sent} after:2025/12/01"
 
     def test_parse_message_to_email(
         self, sample_gmail_message: dict[str, Any], mock_gmail_service: Mock
@@ -218,7 +214,7 @@ class TestGmailClient:
         assert isinstance(email, EmailMessage)
         assert email.content == "This is plain text content."
 
-    def test_fetch_messages_empty_inbox(self, mocker: "MockerFixture") -> None:
+    def test_fetch_messages_empty_inbox(self) -> None:
         """Test fetching messages when inbox is empty."""
         mock_service = Mock()
         mock_service.users().messages().list().execute.return_value = {"messages": []}
@@ -264,7 +260,7 @@ class TestGmailClient:
         assert isinstance(email, EmailMessage)
         assert email.message_id == "abc123def456"
 
-    def test_list_messages_rate_limit_error(self, mocker: "MockerFixture") -> None:
+    def test_list_messages_rate_limit_error(self) -> None:
         """Test rate limit handling in list messages."""
         mock_service = Mock()
 
@@ -329,3 +325,29 @@ class TestGmailClientIntegration:
         assert len(emails) == 2
         assert all(isinstance(email, EmailMessage) for email in emails)
         assert all(email.message_id in ["abc123def456", "xyz789"] for email in emails)
+
+
+def test_indeed_receipt_names_the_employer_from_html() -> None:
+    """Indeed's plain-text part omits the company that its HTML part names."""
+
+    def part(mime_type: str, text: str) -> dict[str, Any]:
+        data = base64.urlsafe_b64encode(text.encode()).decode()
+        return {"mimeType": mime_type, "body": {"data": data}}
+
+    message = {
+        "id": "indeed1", "threadId": "indeed1", "internalDate": "1768000000000",
+        "payload": {
+            "headers": [
+                {"name": "From", "value": "Indeed Apply <indeedapply@indeed.com>"},
+                {"name": "Subject", "value": "Indeed Application: Software Engineer Intern"},
+                {"name": "Date", "value": "Fri, 09 Jan 2026 12:00:00 +0000"},
+            ],
+            "parts": [
+                part("text/plain", "Your application has been submitted. Good luck!"),
+                part("text/html", "<p>The following items were sent to <b>Acme &amp; Sons, LLC</b>."
+                                  " Good luck!</p>"),
+            ],
+        },
+    }
+    email = GmailClient(service=Mock())._parse_message_to_email(message)
+    assert email.content.endswith("Employer: Acme & Sons, LLC")

@@ -8,13 +8,10 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from lazy_email.models.email import ApplicationStatus, EmailMessage, JobApplication
+from lazy_email.models.email import EmailMessage
 
 if TYPE_CHECKING:
-    from _pytest.fixtures import FixtureRequest
-    from _pytest.logging import LogCaptureFixture
     from _pytest.monkeypatch import MonkeyPatch
-    from pytest_mock.plugin import MockerFixture
 
 
 @pytest.fixture
@@ -30,22 +27,6 @@ def sample_email_message() -> EmailMessage:
         date_sent=datetime(2026, 1, 10, 14, 30, 0),
         email_link="https://mail.google.com/mail/u/0/#inbox/abc123def456",
         sender="careers@acmecorp.com",
-    )
-
-
-@pytest.fixture
-def sample_job_application() -> JobApplication:
-    """Create a sample JobApplication for testing.
-
-    Returns:
-        A JobApplication instance with test data.
-    """
-    return JobApplication(
-        company_name="Acme Corp",
-        role="Software Engineer",
-        status=ApplicationStatus.SUBMITTED,
-        date_submitted="2026-01-10",
-        email_link="https://mail.google.com/mail/u/0/#inbox/abc123def456",
     )
 
 

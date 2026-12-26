@@ -1,5 +1,6 @@
-"""Tests for LLM extraction service."""
+"""Tests for the rule-first extractor and its small local model."""
 
+import json
 from datetime import datetime
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
@@ -7,36 +8,29 @@ from unittest.mock import Mock
 import pytest
 
 from lazy_email.llm.extractor import (
-    EXTRACTION_PROMPT,
-    STATUS_MAPPINGS,
     JobApplicationExtractor,
     LLMExtractorError,
-    _map_status_to_enum,
-    _parse_llm_response,
+    ModelAnswer,
 )
-from lazy_email.models.email import ApplicationStatus, EmailMessage, LLMExtractionResult
+from lazy_email.llm.rules import prepare_email
+from lazy_email.models.email import EmailMessage
+from lazy_email.models.recruiting import EmailType, EventType
 
 if TYPE_CHECKING:
-    from _pytest.capture import CaptureFixture
-    from _pytest.fixtures import FixtureRequest
     from _pytest.logging import LogCaptureFixture
-    from _pytest.monkeypatch import MonkeyPatch
     from pytest_mock.plugin import MockerFixture
 
 
-@pytest.fixture
-def sample_email() -> EmailMessage:
-    """Create a sample email message for testing.
-
-    Returns:
-        EmailMessage with job application content.
-    """
+def _model_email(message_id: str = "next-steps") -> EmailMessage:
+    """Build an ambiguous email the deterministic rules hand to the model."""
+    when = datetime(2026, 1, 10, 14, 30, 0)
     return EmailMessage(
-        message_id="test123",
-        content="Thank you for applying to the Software Engineer position at Google. We have received your application and will review it shortly.",
-        date_sent=datetime(2026, 1, 10, 14, 30, 0),
-        email_link="https://mail.google.com/mail/u/0/#inbox/test123",
-        sender="careers@google.com",
+        message_id=message_id,
+        subject="Next steps",
+        content="We would like to move forward in the process.",
+        date_sent=when,
+        email_link=f"https://mail.google.com/mail/u/0/#inbox/{message_id}",
+        sender="recruiting@bigcorp.com",
     )
 
 
@@ -52,108 +46,8 @@ def mock_ollama_client(mocker: "MockerFixture") -> Mock:
     return mock_client
 
 
-class TestMapStatusToEnum:
-    """Tests for _map_status_to_enum function."""
-
-    def test_map_submitted_variations(self) -> None:
-        """Test mapping submitted status variations."""
-        assert _map_status_to_enum("submitted") == ApplicationStatus.SUBMITTED
-        assert _map_status_to_enum("SUBMITTED") == ApplicationStatus.SUBMITTED
-        assert _map_status_to_enum("application received") == ApplicationStatus.SUBMITTED
-        assert _map_status_to_enum("pending") == ApplicationStatus.SUBMITTED
-        assert _map_status_to_enum("under review") == ApplicationStatus.SUBMITTED
-
-    def test_map_rejected_variations(self) -> None:
-        """Test mapping rejected status variations."""
-        assert _map_status_to_enum("rejected") == ApplicationStatus.REJECTED
-        assert _map_status_to_enum("not selected") == ApplicationStatus.REJECTED
-        assert _map_status_to_enum("unsuccessful") == ApplicationStatus.REJECTED
-        assert _map_status_to_enum("position filled") == ApplicationStatus.REJECTED
-
-    def test_map_interview_variations(self) -> None:
-        """Test mapping interview status variations."""
-        assert _map_status_to_enum("interview") == ApplicationStatus.INTERVIEW
-        assert _map_status_to_enum("interview scheduled") == ApplicationStatus.INTERVIEW
-        assert _map_status_to_enum("phone screen") == ApplicationStatus.INTERVIEW
-        assert _map_status_to_enum("technical interview") == ApplicationStatus.INTERVIEW
-
-    def test_map_oa_invite_variations(self) -> None:
-        """Test mapping OA invite status variations."""
-        assert _map_status_to_enum("oa") == ApplicationStatus.OA_INVITE
-        assert _map_status_to_enum("oa invite") == ApplicationStatus.OA_INVITE
-        assert _map_status_to_enum("online assessment") == ApplicationStatus.OA_INVITE
-        assert _map_status_to_enum("coding challenge") == ApplicationStatus.OA_INVITE
-        assert _map_status_to_enum("hackerrank") == ApplicationStatus.OA_INVITE
-
-    def test_map_na_variations(self) -> None:
-        """Test mapping N/A status variations."""
-        assert _map_status_to_enum("n/a") == ApplicationStatus.NA
-        assert _map_status_to_enum("unknown") == ApplicationStatus.NA
-        assert _map_status_to_enum("unclear") == ApplicationStatus.NA
-
-    def test_map_unknown_defaults_to_na(self) -> None:
-        """Test unknown status defaults to N/A."""
-        assert _map_status_to_enum("something random") == ApplicationStatus.NA
-        assert _map_status_to_enum("") == ApplicationStatus.NA
-
-    def test_map_partial_match(self) -> None:
-        """Test partial matching works for status variations."""
-        assert _map_status_to_enum("your application was submitted") == ApplicationStatus.SUBMITTED
-        assert _map_status_to_enum("we regret to inform you rejected") == ApplicationStatus.REJECTED
-
-
-class TestParseLLMResponse:
-    """Tests for _parse_llm_response function."""
-
-    def test_parse_valid_json(self) -> None:
-        """Test parsing valid JSON response."""
-        response = '{"company_name": "Google", "role": "Software Engineer", "status": "submitted"}'
-        result = _parse_llm_response(response)
-
-        assert isinstance(result, LLMExtractionResult)
-        assert result.company_name == "Google"
-        assert result.role == "Software Engineer"
-        assert result.status_raw == "submitted"
-
-    def test_parse_json_with_markdown_code_block(self) -> None:
-        """Test parsing JSON wrapped in markdown code block."""
-        response = '```json\n{"company_name": "Meta", "role": "Data Scientist", "status": "interview"}\n```'
-        result = _parse_llm_response(response)
-
-        assert result.company_name == "Meta"
-        assert result.role == "Data Scientist"
-        assert result.status_raw == "interview"
-
-    def test_parse_json_with_whitespace(self) -> None:
-        """Test parsing JSON with extra whitespace."""
-        response = '  \n  {"company_name": "Amazon", "role": "SDE", "status": "oa_invite"}  \n  '
-        result = _parse_llm_response(response)
-
-        assert result.company_name == "Amazon"
-        assert result.role == "SDE"
-        assert result.status_raw == "oa_invite"
-
-    def test_parse_invalid_json_returns_defaults(self) -> None:
-        """Test invalid JSON returns default values."""
-        response = "This is not valid JSON"
-        result = _parse_llm_response(response)
-
-        assert result.company_name == "Unknown"
-        assert result.role == "Unknown"
-        assert result.status_raw == "N/A"
-
-    def test_parse_partial_json_uses_defaults(self) -> None:
-        """Test partial JSON uses defaults for missing fields."""
-        response = '{"company_name": "Netflix"}'
-        result = _parse_llm_response(response)
-
-        assert result.company_name == "Netflix"
-        assert result.role == "Unknown"
-        assert result.status_raw == "n/a"
-
-
-class TestJobApplicationExtractor:
-    """Tests for JobApplicationExtractor class."""
+class TestJobApplicationExtractorInit:
+    """Tests for lazy extractor construction."""
 
     def test_init_with_defaults(self, mocker: "MockerFixture") -> None:
         """Test extractor initializes with default settings."""
@@ -180,189 +74,263 @@ class TestJobApplicationExtractor:
         assert extractor.model == "llama3.2:3b"
         assert extractor.host == "http://custom:11434"
 
-    def test_extract_from_content(
-        self, mock_ollama_client: Mock, mocker: "MockerFixture"
+
+class TestOllamaClientTimeout:
+    """Inference clients are constructed with bounded socket timeouts."""
+
+    def test_ollama_client_gets_explicit_timeout(self, mocker: "MockerFixture") -> None:
+        """A hung Ollama server must not stall the pipeline forever; reads cap at 120s."""
+        mocker.patch("lazy_email.llm.extractor.get_settings")
+        client_factory = mocker.patch("lazy_email.llm.extractor.ollama.Client")
+        client_factory.return_value.list.return_value = {"models": [{"model": "qwen2.5:3b"}]}
+
+        extractor = JobApplicationExtractor(model="qwen2.5:3b", host="http://localhost:11434")
+
+        assert extractor.verify_connection() is True
+        timeout = client_factory.call_args.kwargs["timeout"]
+        assert timeout.read == 120.0
+        assert timeout.connect == 5.0
+
+
+class TestVerifyConnection:
+    """Connection checks target the exact configured model tag."""
+
+    def test_verify_connection_success(self, mock_ollama_client: Mock, mocker: "MockerFixture") -> None:
+        """An available exact model name passes the check."""
+        mocker.patch("lazy_email.llm.extractor.get_settings")
+        mock_ollama_client.list.return_value = {"models": [{"model": "qwen2.5:3b"}]}
+
+        extractor = JobApplicationExtractor(model="qwen2.5:3b", host="http://localhost:11434")
+
+        assert extractor.verify_connection() is True
+
+    def test_verify_connection_accepts_latest_tag(self, mock_ollama_client: Mock, mocker: "MockerFixture") -> None:
+        """A tagless model name matches its implicit :latest listing entry."""
+        mocker.patch("lazy_email.llm.extractor.get_settings")
+        mock_ollama_client.list.return_value = {"models": [{"model": "llama3.2:latest"}]}
+
+        extractor = JobApplicationExtractor(model="llama3.2", host="http://localhost:11434")
+
+        assert extractor.verify_connection() is True
+
+    def test_verify_connection_model_mismatch(
+        self, mock_ollama_client: Mock, mocker: "MockerFixture", caplog: "LogCaptureFixture"
     ) -> None:
-        """Test extracting data from email content."""
-        # Setup mock response
-        mock_ollama_client.chat.return_value = {
-            "message": {
-                "content": '{"company_name": "Google", "role": "Software Engineer", "status": "submitted"}'
-            }
-        }
-        mocker.patch("lazy_email.llm.extractor.get_settings", return_value=Mock(
-            ollama_model="qwen2.5:3b",
-            ollama_host="http://localhost:11434"
-        ))
+        """A different tag of the same family fails and advises pulling the model."""
+        mocker.patch("lazy_email.llm.extractor.get_settings")
+        mock_ollama_client.list.return_value = {"models": [{"model": "qwen2.5:7b"}]}
 
-        extractor = JobApplicationExtractor()
-        result = extractor.extract_from_content("Thank you for applying to Google...")
+        extractor = JobApplicationExtractor(model="qwen2.5:3b", host="http://localhost:11434")
+        with caplog.at_level("WARNING"):
+            assert extractor.verify_connection() is False
 
-        assert result.company_name == "Google"
-        assert result.role == "Software Engineer"
-        assert result.status_raw == "submitted"
+        assert "ollama pull qwen2.5:3b" in caplog.text
 
-    def test_extract_from_email(
-        self, mock_ollama_client: Mock, sample_email: EmailMessage, mocker: "MockerFixture"
-    ) -> None:
-        """Test extracting JobApplication from EmailMessage."""
-        # Setup mock response
-        mock_ollama_client.chat.return_value = {
-            "message": {
-                "content": '{"company_name": "Google", "role": "Software Engineer", "status": "submitted"}'
-            }
-        }
-        mocker.patch("lazy_email.llm.extractor.get_settings", return_value=Mock(
-            ollama_model="qwen2.5:3b",
-            ollama_host="http://localhost:11434"
-        ))
+    def test_verify_connection_failure(self, mock_ollama_client: Mock, mocker: "MockerFixture",
+                                       caplog: "LogCaptureFixture") -> None:
+        """Service errors return False and log the host, never raising."""
+        mocker.patch("lazy_email.llm.extractor.get_settings")
+        mock_ollama_client.list.side_effect = ConnectionError("unavailable")
 
-        extractor = JobApplicationExtractor()
-        result = extractor.extract_from_email(sample_email)
+        extractor = JobApplicationExtractor(model="qwen2.5:3b", host="http://localhost:11434")
+        with caplog.at_level("WARNING"):
+            assert extractor.verify_connection() is False
 
-        assert result.company_name == "Google"
-        assert result.role == "Software Engineer"
-        assert result.status == ApplicationStatus.SUBMITTED
-        assert result.date_submitted == "2026-01-10"
-        assert result.email_link == sample_email.email_link
+        assert "http://localhost:11434" in caplog.text
 
-    def test_extract_batch_success(
-        self, mock_ollama_client: Mock, sample_email: EmailMessage, mocker: "MockerFixture"
-    ) -> None:
-        """Test batch extraction with multiple emails."""
-        mock_ollama_client.chat.return_value = {
-            "message": {
-                "content": '{"company_name": "TestCo", "role": "Engineer", "status": "interview"}'
-            }
-        }
-        mocker.patch("lazy_email.llm.extractor.get_settings", return_value=Mock(
-            ollama_model="qwen2.5:3b",
-            ollama_host="http://localhost:11434"
-        ))
+    def test_rules_only_never_contacts_service(self, mocker: "MockerFixture") -> None:
+        """Deterministic mode reports readiness without constructing a client."""
+        client_factory = mocker.patch("lazy_email.llm.extractor.ollama.Client")
+        mocker.patch("lazy_email.llm.extractor.get_settings")
 
-        extractor = JobApplicationExtractor()
-        emails = [sample_email, sample_email]
-        results = extractor.extract_batch(emails)
+        extractor = JobApplicationExtractor(model="qwen2.5:3b", host="http://localhost:11434",
+                                            rules_only=True)
 
-        assert len(results) == 2
-        assert all(r.company_name == "TestCo" for r in results)
-        assert all(r.status == ApplicationStatus.INTERVIEW for r in results)
-
-    def test_extract_batch_with_failure(
-        self, mock_ollama_client: Mock, sample_email: EmailMessage, mocker: "MockerFixture"
-    ) -> None:
-        """Test batch extraction handles failures gracefully."""
-        from ollama import ResponseError
-
-        # First call succeeds, second fails
-        mock_ollama_client.chat.side_effect = [
-            {"message": {"content": '{"company_name": "Good", "role": "Dev", "status": "submitted"}'}},
-            ResponseError("Model error"),
-        ]
-        mocker.patch("lazy_email.llm.extractor.get_settings", return_value=Mock(
-            ollama_model="qwen2.5:3b",
-            ollama_host="http://localhost:11434"
-        ))
-
-        extractor = JobApplicationExtractor()
-        emails = [sample_email, sample_email]
-        results = extractor.extract_batch(emails)
-
-        assert len(results) == 2
-        assert results[0].company_name == "Good"
-        assert results[1].company_name == "Unknown"  # Fallback for failed extraction
-        assert results[1].status == ApplicationStatus.NA
-
-    def test_call_llm_error_handling(
-        self, mock_ollama_client: Mock, mocker: "MockerFixture"
-    ) -> None:
-        """Test LLM call error handling."""
-        from ollama import ResponseError
-
-        mock_ollama_client.chat.side_effect = ResponseError("Connection failed")
-        mocker.patch("lazy_email.llm.extractor.get_settings", return_value=Mock(
-            ollama_model="qwen2.5:3b",
-            ollama_host="http://localhost:11434"
-        ))
-
-        extractor = JobApplicationExtractor()
-
-        with pytest.raises(LLMExtractorError, match="Ollama API error"):
-            extractor.extract_from_content("test content")
-
-    def test_verify_connection_success(
-        self, mock_ollama_client: Mock, mocker: "MockerFixture"
-    ) -> None:
-        """Test successful connection verification."""
-        mock_ollama_client.list.return_value = {
-            "models": [{"name": "qwen2.5:3b"}]
-        }
-        mock_ollama_client.chat.return_value = {
-            "message": {"content": '{"test": "ok"}'}
-        }
-        mocker.patch("lazy_email.llm.extractor.get_settings", return_value=Mock(
-            ollama_model="qwen2.5:3b",
-            ollama_host="http://localhost:11434"
-        ))
-
-        extractor = JobApplicationExtractor()
-        result = extractor.verify_connection()
-
-        assert result is True
-
-    def test_verify_connection_model_not_found(
-        self, mock_ollama_client: Mock, mocker: "MockerFixture", capsys: "CaptureFixture[str]"
-    ) -> None:
-        """Test connection verification when model is not found."""
-        mock_ollama_client.list.return_value = {
-            "models": [{"name": "other-model:latest"}]
-        }
-        mocker.patch("lazy_email.llm.extractor.get_settings", return_value=Mock(
-            ollama_model="qwen2.5:3b",
-            ollama_host="http://localhost:11434"
-        ))
-
-        extractor = JobApplicationExtractor()
-        result = extractor.verify_connection()
-
-        assert result is False
-        captured = capsys.readouterr()
-        assert "not found" in captured.out
-        assert "ollama pull" in captured.out
+        assert extractor.verify_connection() is True
+        client_factory.assert_not_called()
 
 
-class TestStatusMappings:
-    """Tests for STATUS_MAPPINGS dictionary."""
+class TestCallLLM:
+    """Transport failures become retryable extractor errors."""
 
-    def test_all_status_values_are_valid_enums(self) -> None:
-        """Verify all mapped values are valid ApplicationStatus enums."""
-        for status in STATUS_MAPPINGS.values():
-            assert isinstance(status, ApplicationStatus)
+    def test_call_llm_wraps_service_error(self, mock_ollama_client: Mock, mocker: "MockerFixture") -> None:
+        """Any transport exception raises LLMExtractorError rather than a bare error."""
+        mocker.patch("lazy_email.llm.extractor.get_settings")
+        mock_ollama_client.chat.side_effect = ConnectionError("refused")
 
-    def test_mappings_cover_all_enum_values(self) -> None:
-        """Verify mappings exist for all ApplicationStatus values."""
-        mapped_statuses = set(STATUS_MAPPINGS.values())
-        enum_statuses = set(ApplicationStatus)
-        assert mapped_statuses == enum_statuses
+        extractor = JobApplicationExtractor(model="qwen2.5:3b", host="http://localhost:11434")
+
+        with pytest.raises(LLMExtractorError, match="Ollama extraction failed"):
+            extractor._call_llm("prompt")
+
+    def test_call_llm_rejects_non_text_content(self, mock_ollama_client: Mock,
+                                               mocker: "MockerFixture") -> None:
+        """A schema-constrained response without message text is a service failure."""
+        mocker.patch("lazy_email.llm.extractor.get_settings")
+        mock_ollama_client.chat.return_value = {"message": {"content": None}}
+
+        extractor = JobApplicationExtractor(model="qwen2.5:3b", host="http://localhost:11434")
+
+        with pytest.raises(LLMExtractorError, match="did not contain message text"):
+            extractor._call_llm("prompt")
 
 
-class TestExtractionPrompt:
-    """Tests for extraction prompt template."""
+def _answer(outcome: str, company: str | None = None, role: str | None = None) -> str:
+    """Build one model response."""
+    return json.dumps({"outcome": outcome, "company": company, "role": role})
 
-    def test_prompt_contains_required_fields(self) -> None:
-        """Verify prompt mentions all required extraction fields."""
-        assert "company_name" in EXTRACTION_PROMPT
-        assert "role" in EXTRACTION_PROMPT
-        assert "status" in EXTRACTION_PROMPT
 
-    def test_prompt_contains_status_options(self) -> None:
-        """Verify prompt lists all status options."""
-        assert "submitted" in EXTRACTION_PROMPT
-        assert "rejected" in EXTRACTION_PROMPT
-        assert "interview" in EXTRACTION_PROMPT
-        assert "oa_invite" in EXTRACTION_PROMPT
-        assert "n/a" in EXTRACTION_PROMPT
+def _mail(subject: str, content: str, sender: str = "Acme Recruiting <jobs@acme.example>",
+          message_id: str = "mail") -> EmailMessage:
+    return _model_email(message_id).model_copy(update={
+        "subject": subject, "content": content, "sender": sender,
+    })
 
-    def test_prompt_has_placeholder_for_content(self) -> None:
-        """Verify prompt has placeholder for email content."""
-        assert "{email_content}" in EXTRACTION_PROMPT
+
+#: A decision worded in a way no rule recognizes.
+_UNUSUAL_REJECTION = _mail(
+    "Your Acme application", "Thank you for your interest in the Data Analyst Intern role at Acme. "
+    "The team went a different way this season. We wish you the best in your search.")
+
+
+@pytest.fixture
+def extract(mocker: "MockerFixture"):
+    """Run extraction with a scripted model response; None forbids calling the model."""
+    mocker.patch("lazy_email.llm.extractor.get_settings")
+
+    def run(email: EmailMessage, response: str | None, **options: bool):
+        extractor = JobApplicationExtractor(model="m", host="h", **options)
+
+        def call(_prompt: str) -> str:
+            assert response is not None, "the model must not be consulted"
+            return response
+
+        extractor._call_llm = call
+        return extractor.extract_from_email(email)
+
+    return run
+
+
+class TestModelRequest:
+    """The request keeps small models fast and on task."""
+
+    def test_thinking_is_disabled(self, mock_ollama_client: Mock, mocker: "MockerFixture") -> None:
+        """Reasoning models would otherwise spend many seconds per email before answering."""
+        mocker.patch("lazy_email.llm.extractor.get_settings")
+        mock_ollama_client.chat.return_value = {"message": {"content": _answer("rejected")}}
+
+        JobApplicationExtractor(model="m", host="h").extract_from_email(_UNUSUAL_REJECTION)
+
+        assert mock_ollama_client.chat.call_args.kwargs["think"] is False
+
+    def test_prompt_drops_styles_and_links(self) -> None:
+        """Leaked CSS and tracking links must not crowd out the message itself."""
+        styles = " ".join(f".c{i} {{ color: #fff; }}" for i in range(40))
+        email = _mail("Update", f"{styles} We chose someone else. https://track.example/{'x' * 500}")
+
+        prompt = JobApplicationExtractor._prompt(prepare_email(email))
+
+        assert "We chose someone else." in prompt
+        assert "color" not in prompt
+        assert "track.example" not in prompt
+
+
+class TestModelAnswers:
+    """The model adds outcomes the rules miss, within limits."""
+
+    def test_rejection_the_rules_miss_is_recorded(self, extract) -> None:
+        """This is what the model is for: decisions in unfamiliar wording."""
+        assert extract(_UNUSUAL_REJECTION, None, rules_only=True).event is None
+
+        decision = extract(_UNUSUAL_REJECTION, _answer("rejected", "Acme", "Data Analyst Intern"))
+
+        assert decision.event is not None
+        assert decision.event.event_type == EventType.REJECTED
+        assert decision.event.employer == "Acme"
+        assert decision.event.role == "Data Analyst Intern"
+        assert decision.review_reason is None
+
+    def test_offer_is_never_taken_from_the_model_alone(self, extract) -> None:
+        """A false offer is the costliest mistake, so it waits for review."""
+        decision = extract(_UNUSUAL_REJECTION, _answer("offer", "Acme"))
+
+        assert decision.event is None
+        assert "offer" in (decision.review_reason or "").lower()
+
+    def test_rules_keep_the_outcome_they_recognize(self, extract) -> None:
+        """A model error cannot turn a clear receipt into a rejection."""
+        email = _mail("Thank you for applying to Acme", "Thank you for applying to Acme.")
+
+        decision = extract(email, _answer("rejected", "Acme"))
+
+        assert decision.event is not None
+        assert decision.event.event_type == EventType.APPLICATION_SUBMITTED
+
+    @pytest.mark.parametrize("response", [
+        _answer("application_received", "Acme"), _answer("not_about_my_application"), "not json",
+    ])
+    def test_receipt_without_a_title_still_counts(self, extract, response: str) -> None:
+        """No model answer, good or bad, may send an untitled receipt to review."""
+        email = _mail("Thank you for applying to Acme", "Thank you for applying to Acme.")
+
+        decision = extract(email, response)
+
+        assert decision.event is not None
+        assert decision.event.employer == "Acme"
+        assert decision.review_reason is None
+
+    def test_employer_absent_from_the_email_is_not_recorded(self, extract) -> None:
+        """An invented company never creates an application."""
+        email = _mail("Update", "We went a different way this season.", "Notices <a@b.example>")
+
+        decision = extract(email, _answer("rejected", "Globex"))
+
+        assert decision.event is None or decision.event.employer is None
+        assert decision.review_reason
+
+    def test_unrelated_mail_needs_no_review(self, extract) -> None:
+        """A clear "not about an application" settles the email."""
+        decision = extract(_mail("Survey", "Tell us about our careers site."),
+                           _answer("not_about_my_application", "Acme"))
+
+        assert decision.event is None
+        assert decision.review_reason is None
+
+    @pytest.mark.parametrize("response", [
+        "```json\n{}\n```", '{"outcome": "maybe", "company": null, "role": null}',
+        '{"outcome": "rejected"}',
+    ])
+    def test_malformed_answer_goes_to_review(self, extract, response: str) -> None:
+        """Output outside the schema is never interpreted."""
+        decision = extract(_UNUSUAL_REJECTION, response)
+
+        assert decision.event is None
+        assert decision.review_reason == "Invalid structured model response"
+
+    def test_placeholder_values_mean_unknown(self) -> None:
+        """Small models write "N/A" or an empty string instead of null."""
+        answer = ModelAnswer.model_validate_json(_answer("rejected", "N/A", ""))
+        assert (answer.company, answer.role) == (None, None)
+
+
+class TestExcludedMail:
+    """Boilerplate does not hide a decision; real newsletters stay away from the model."""
+
+    @pytest.mark.parametrize("footer", [
+        "To change your preferences, unsubscribe.", "More job matches: jobs for you at Globex.",
+    ])
+    def test_decision_with_boilerplate_is_consulted(self, extract, footer: str) -> None:
+        """Rejections often carry an unsubscribe link or a list of other jobs."""
+        email = _mail("Update from Acme", "Acme went a different way with your application for "
+                      f"Data Analyst Intern. {footer}")
+
+        assert extract(email, None, rules_only=True).event is None
+        decision = extract(email, _answer("rejected", "Acme", "Data Analyst Intern"))
+
+        assert decision.event is not None
+        assert decision.event.event_type == EventType.REJECTED
+
+    def test_job_alert_never_reaches_the_model(self, extract) -> None:
+        """Recommendations stay excluded without spending model time."""
+        email = _mail("Jobs for you", "New job matches: Data Analyst Intern at Acme.")
+        assert extract(email, None).classification.email_type == EmailType.JOB_RECOMMENDATION

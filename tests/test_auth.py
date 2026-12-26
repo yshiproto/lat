@@ -3,7 +3,7 @@
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
 import pytest
 from google.oauth2.credentials import Credentials
@@ -94,7 +94,7 @@ class TestGetCredentialsPath:
         monkeypatch.delenv("CREDENTIALS_PATH", raising=False)
         monkeypatch.chdir(tmp_path)  # no credentials.json here
 
-        with pytest.raises(AuthenticationError, match="lazy-email setup"):
+        with pytest.raises(AuthenticationError, match="lat setup"):
             _get_credentials_path()
 
 
@@ -184,7 +184,7 @@ class TestGetCredentials:
             return_value=mock_expired_credentials,
         )
 
-        def refresh_side_effect(request):
+        def refresh_side_effect(_request):
             mock_expired_credentials.valid = True
             mock_expired_credentials.expired = False
 
@@ -198,13 +198,13 @@ class TestGetCredentials:
     def test_get_credentials_raises_when_no_token(
         self, mocker: "MockerFixture", tmp_path: Path
     ) -> None:
-        """Raise AuthenticationError directing user to run lazy-email setup/login."""
+        """Raise AuthenticationError directing user to run lat setup/login."""
         token_file = tmp_path / "token.json"  # does not exist
 
         mocker.patch("lazy_email.auth.google_auth._migrate_legacy_token")
         mocker.patch("lazy_email.auth.google_auth._get_token_file_path", return_value=token_file)
 
-        with pytest.raises(AuthenticationError, match="lazy-email setup"):
+        with pytest.raises(AuthenticationError, match="lat setup"):
             get_credentials()
 
     def test_get_credentials_raises_when_credentials_path_missing(

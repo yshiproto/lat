@@ -6,9 +6,11 @@ rate limit handling.
 """
 
 import base64
+import re
 import time
-from datetime import datetime
-from typing import Any, Optional
+from datetime import datetime, timezone
+from html import unescape
+from typing import Any
 
 from googleapiclient.discovery import Resource
 from googleapiclient.errors import HttpError
@@ -115,14 +117,37 @@ def _extract_text_from_payload(payload: dict[str, Any]) -> str:
                     # Basic HTML stripping (could be improved with BeautifulSoup)
                     html = base64.urlsafe_b64decode(data).decode("utf-8", errors="ignore")
                     # Simple HTML tag removal
-                    import re
-
                     text = re.sub(r"<[^>]+>", "", html)
                     return text.strip()
                 except Exception:
                     continue
 
     return ""
+
+
+def _indeed_employer(payload: dict[str, Any]) -> str | None:
+    """Read the employer from an Indeed Apply receipt.
+
+    Indeed names the company only in the HTML part; its plain-text part, which is
+    what every other sender is read from, omits it.
+
+    Args:
+        payload: Email payload from Gmail API.
+
+    Returns:
+        The company the application was sent to, or None if not stated.
+    """
+    for part in payload.get("parts", []):
+        nested = _indeed_employer(part)
+        if nested:
+            return nested
+    data = payload.get("body", {}).get("data")
+    if payload.get("mimeType") != "text/html" or not data:
+        return None
+    html = base64.urlsafe_b64decode(data).decode("utf-8", errors="ignore")
+    text = " ".join(unescape(re.sub(r"<[^>]+>", " ", html)).split())
+    match = re.search(r"following items were sent to (.{2,80}?)\s*\. Good luck", text)
+    return match.group(1) if match else None
 
 
 class GmailClient:
@@ -137,7 +162,7 @@ class GmailClient:
         user_id: Gmail user ID (default: 'me' for authenticated user).
     """
 
-    def __init__(self, service: Optional[Resource] = None) -> None:
+    def __init__(self, service: Resource | None = None) -> None:
         """Initialize Gmail client.
 
         Args:
@@ -153,8 +178,8 @@ class GmailClient:
         stop=stop_after_attempt(5),
     )
     def _list_messages_page(
-        self, query: str, max_results: int = 100, page_token: Optional[str] = None
-    ) -> tuple[list[dict[str, str]], Optional[str]]:
+        self, query: str, max_results: int = 100, page_token: str | None = None
+    ) -> tuple[list[dict[str, str]], str | None]:
         """List a single page of message IDs matching query.
 
         Args:
@@ -185,7 +210,7 @@ class GmailClient:
             raise GmailClientError(f"Failed to list messages: {e}") from e
 
     def _list_messages_with_retry(
-        self, query: str, max_results: Optional[int] = None
+        self, query: str, max_results: int | None = None
     ) -> list[dict[str, str]]:
         """List all message IDs matching query with pagination.
 
@@ -200,7 +225,7 @@ class GmailClient:
             GmailClientError: If API call fails after retries.
         """
         all_messages: list[dict[str, str]] = []
-        page_token: Optional[str] = None
+        page_token: str | None = None
         page_size = 100  # Gmail API max per page
 
         while True:
@@ -248,7 +273,7 @@ class GmailClient:
                 raise
             raise GmailClientError(f"Failed to get message {message_id}: {e}") from e
 
-    def _build_query(self, since_date: Optional[str] = None, until_date: Optional[str] = None) -> str:
+    def _build_query(self, since_date: str | None = None, until_date: str | None = None) -> str:
         """Build Gmail search query string.
 
         Args:
@@ -256,9 +281,10 @@ class GmailClient:
             until_date: Optional date in YYYY-MM-DD format to filter emails (exclusive).
 
         Returns:
-            Gmail query string (e.g., 'category:primary after:2025/12/01 before:2025/12/31').
+            Gmail query covering Primary, Updates (where Gmail files most application
+            receipts and decisions), and sent mail.
         """
-        query_parts = ["category:primary"]
+        query_parts = ["{category:primary category:updates in:sent}"]
 
         if since_date:
             # Convert YYYY-MM-DD to YYYY/MM/DD for Gmail query
@@ -293,15 +319,27 @@ class GmailClient:
             sender = _extract_header_value(headers, "From")
             subject = _extract_header_value(headers, "Subject")
 
-            # Parse date
+            # Gmail internalDate is immutable, unlike processing time or a malformed header.
+            internal_date = message.get("internalDate")
+            try:
+                received_at = (
+                    datetime.fromtimestamp(int(internal_date) / 1000, tz=timezone.utc)
+                    if internal_date is not None
+                    else _parse_email_date(date_str)
+                )
+            except (ValueError, TypeError, OverflowError, OSError) as exc:
+                raise GmailClientError(f"Invalid received timestamp for {message_id}") from exc
             try:
                 date_sent = _parse_email_date(date_str)
             except ValueError:
-                # Fallback to current time if date parsing fails
-                date_sent = datetime.now()
+                date_sent = received_at
 
             # Extract email content
             content = _extract_text_from_payload(message["payload"])
+            if "indeedapply@indeed.com" in sender:
+                employer = _indeed_employer(message["payload"])
+                if employer:
+                    content += f"\nEmployer: {employer}"
 
             # Build Gmail link
             email_link = f"https://mail.google.com/mail/u/0/#inbox/{message_id}"
@@ -313,17 +351,21 @@ class GmailClient:
                 date_sent=date_sent,
                 email_link=email_link,
                 sender=sender,
+                received_at=received_at,
+                thread_id=message.get("threadId"),
+                labels=tuple(message.get("labelIds", [])),
+                recipient=_extract_header_value(headers, "To"),
             )
         except KeyError as e:
             raise GmailClientError(f"Missing required field in message: {e}") from e
 
     def fetch_messages(
         self,
-        since_date: Optional[str] = None,
-        until_date: Optional[str] = None,
-        max_results: Optional[int] = None,
+        since_date: str | None = None,
+        until_date: str | None = None,
+        max_results: int | None = None,
     ) -> list[EmailMessage]:
-        """Fetch emails from primary inbox with optional date filter.
+        """Fetch primary, updates, and sent emails with optional date filter.
 
         Args:
             since_date: Optional date in YYYY-MM-DD format. Only emails

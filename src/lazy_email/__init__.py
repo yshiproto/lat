@@ -1,4 +1,4 @@
-"""Lazy Email to Spreadsheet
+"""Lazy Application Tracker
 
 A lightweight tool to extract job application data from emails and
 populating a spreadsheet, with the help of an LLM.
