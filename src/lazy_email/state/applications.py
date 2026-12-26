@@ -644,6 +644,11 @@ class ApplicationStore:
                     <= event.received_at):
                 cls._join(event, plausible[0], "sole_employer", matched)
                 return
+            if event.event_type in {EventType.REJECTED, EventType.APPLICATION_CLOSED}:
+                undecided = cls._open_at(event, candidates, ROLE_MATCH_WINDOW)
+                if len(undecided) == 1:
+                    cls._join(event, undecided[0][1], "sole_open_application", matched)
+                    return
             reviews[event.message_id] = _Review("Employer alone cannot identify an application", candidates)
             return
         compatible = [group for group in candidates

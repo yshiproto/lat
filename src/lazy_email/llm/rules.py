@@ -588,6 +588,10 @@ def classify_prepared(email: EmailMessage, prepared: PreparedEmail) -> EmailClas
         return EmailClassification(message_id=email.message_id, email_type=EmailType.UNKNOWN,
                                    confidence=1.0, reason="Conflicting current terminal recruiting actions",
                                    source="EVENT_CONFLICTING_TERMINAL")
+    if (prepared.sender_email or "").startswith("calendar-notification@"):
+        return EmailClassification(message_id=email.message_id, email_type=EmailType.CALENDAR_EVENT,
+                                   confidence=0.99, reason="Calendar reminder, not a new recruiting action",
+                                   source="EXCLUSION_CALENDAR_REMINDER")
     if _search(r"^(?:updated|canceled|cancelled) invitation:", prepared.subject) and _search(
         r"\bthis event has been updated\b|\bpowered by Google Calendar\b", prepared.body,
     ):
@@ -791,14 +795,14 @@ def validate_role(candidate: str, evidence: str | None, source: str | None,
     if not value or len(value) > 180 or len(value.split()) > 24 or _search(
         r"https?://|www\.|@|\bR[- ]?\d{4,}\b|^(?:your|our|the|a|an|this)\s+"
         r"(?:interest|application|team|opportunity|company|digital interview)\b|"
-        r"^(?:this|that|it|applying|applied|joining|received|thank|please|"
+        r"^(?:this|that|(?-i:it)|applying|applied|joining|received|thank|please|"
         r"we|you|job|invitation|instructions?|assessment|position with)\b|"
         r"\b(?:have|has|was|were|would|could|should|helps?|learn|your|"
         r"submitted|received|withdrawn|logging into|click here|"
         r"pursuing a career|campus program|for your application|"
         r"newsletter|to stay|look forward|is appreciated|are thrilled|"
         r"look forward to learning)\b|"
-        r"\bcareers?$|\bupdate$|^(?:additional|multiple)\s|^\d+$", value
+        r"\bcareers?$|\bupdate$|^outcome$|^(?:additional|multiple)\s|^\d+$", value
     ) or (value.casefold() == "internship" and source != "STATED_TITLE") or value.casefold() in {
         "position", "role", "job", "recruiter", "n/a",
         "unknown", "not specified", "general opportunities", "swe default",
@@ -1018,6 +1022,13 @@ def _sent_identity(prepared: PreparedEmail) -> Identity:
         role_evidence=match.group(0) if role and match else None,
         evidence=(address,) if employer else (),
     )
+
+
+def is_assessment_vendor(prepared: PreparedEmail) -> bool:
+    """Recognize testing services, whose mail names the test rather than the job."""
+    return _domain_value(prepared.sender_domain, PROVIDER_DOMAINS) in {
+        "HackerRank", "CodeSignal", "Codility", "pymetrics",
+    }
 
 
 def extract_identity(prepared: PreparedEmail) -> Identity:
@@ -1287,11 +1298,7 @@ def extract_identity(prepared: PreparedEmail) -> Identity:
         ):
             for match in re.finditer(pattern, text, re.IGNORECASE):
                 roles.append((match.group(1), confidence, source, match.group(0)))
-    # Assessment vendors put the test's name in the subject, not the job's.
-    vendor = _domain_value(prepared.sender_domain, PROVIDER_DOMAINS) in {
-        "HackerRank", "CodeSignal", "Codility", "pymetrics",
-    }
-    titles = find_titles("" if vendor else subject, body)
+    titles = find_titles("" if is_assessment_vendor(prepared) else subject, body)
     roles.extend((found.title, 0.80, "STATED_TITLE", found.evidence) for found in titles)
     # Stable sort keeps template order among equally strong candidates while
     # moving generic prose behind labeled, sender and URL evidence.
@@ -1325,6 +1332,8 @@ def extract_identity(prepared: PreparedEmail) -> Identity:
             if company:
                 candidate = re.sub(r"^" + re.escape(company) + r"\s+(?=20\d{2}\s|[A-Z][a-z]+ing\b)",
                                    "", candidate)
+            if company:
+                candidate = re.sub(r"\s+[-–—]\s+" + re.escape(company) + r"$", "", candidate)
             if company and source == "ROLE_RECEIPT_SUBJECT":
                 candidate = re.sub(r"^" + re.escape(company) + r"\s+", "", candidate)
             role, role_confidence = candidate, confidence

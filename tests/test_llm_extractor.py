@@ -1,4 +1,4 @@
-"""Tests for the rule-first Ollama extractor and its strict model schema."""
+"""Tests for the rule-first extractor and its small local model."""
 
 import json
 from datetime import datetime
@@ -6,14 +6,13 @@ from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
 import pytest
-from pydantic import ValidationError
 
 from lazy_email.llm.extractor import (
     JobApplicationExtractor,
     LLMExtractorError,
-    ModelDecision,
-    parse_model_response,
+    ModelAnswer,
 )
+from lazy_email.llm.rules import prepare_email
 from lazy_email.models.email import EmailMessage
 from lazy_email.models.recruiting import EmailType, EventType
 
@@ -176,304 +175,162 @@ class TestCallLLM:
             extractor._call_llm("prompt")
 
 
-def _decision_payload(**overrides: object) -> dict[str, object]:
-    """Build a minimal valid strict application-event payload."""
-    payload: dict[str, object] = {
-        "email_type": "APPLICATION_EVENT",
-        "confidence": 0.95,
-        "reason": "Explicit confirmation",
-        "employer": "Google",
-        "employer_confidence": 0.95,
-        "role": "Software Engineer",
-        "role_confidence": 0.95,
-        "requisition_id": None,
-        "ats_application_id": None,
-        "location": None,
-        "event_type": "APPLICATION_RECEIVED",
-        "event_confidence": 0.95,
-        "evidence": ["received your application"],
-    }
-    payload.update(overrides)
-    return payload
+def _answer(outcome: str, company: str | None = None, role: str | None = None) -> str:
+    """Build one model response."""
+    return json.dumps({"outcome": outcome, "company": company, "role": role})
 
 
-class TestParseModelResponse:
-    """The parser admits exactly one strict JSON object."""
-
-    def test_parses_valid_decision(self) -> None:
-        """A complete schema-conformant payload round-trips into a ModelDecision."""
-        decision = parse_model_response(json.dumps(_decision_payload()))
-
-        assert decision.email_type == EmailType.APPLICATION_EVENT
-        assert decision.event_type == EventType.APPLICATION_RECEIVED
-        assert decision.employer == "Google"
-
-    def test_rejects_fenced_json(self) -> None:
-        """Markdown fences from chatty models are not accepted."""
-        with pytest.raises(json.JSONDecodeError):
-            parse_model_response("```json\n" + json.dumps(_decision_payload()) + "\n```")
-
-    def test_rejects_trailing_prose(self) -> None:
-        """Extra narration after the object fails parsing."""
-        with pytest.raises(json.JSONDecodeError):
-            parse_model_response(json.dumps(_decision_payload()) + " Hope this helps!")
-
-    def test_rejects_duplicate_keys(self) -> None:
-        """Contradictory duplicated keys never silently coerce."""
-        text = '{"email_type":"NEWSLETTER","email_type":"APPLICATION_EVENT"}'
-
-        with pytest.raises(ValueError, match="Duplicate JSON key"):
-            parse_model_response(text)
-
-    def test_rejects_extra_keys(self) -> None:
-        """Fields outside the schema (e.g. fabricated dates) are forbidden."""
-        with pytest.raises(ValidationError):
-            parse_model_response(json.dumps(_decision_payload(date_applied="2026-01-01")))
+def _mail(subject: str, content: str, sender: str = "Acme Recruiting <jobs@acme.example>",
+          message_id: str = "mail") -> EmailMessage:
+    return _model_email(message_id).model_copy(update={
+        "subject": subject, "content": content, "sender": sender,
+    })
 
 
-class TestModelDecisionSchema:
-    """Cross-field validation blocks placeholder and contradictory output."""
-
-    def test_rejects_placeholder_employer(self) -> None:
-        """N/A-style placeholders must be JSON null."""
-        with pytest.raises(ValidationError):
-            ModelDecision.model_validate(_decision_payload(employer="N/A"))
-
-    def test_rejects_nonzero_confidence_for_null_employer(self) -> None:
-        """An unknown employer cannot claim partial confidence."""
-        with pytest.raises(ValidationError):
-            ModelDecision.model_validate(_decision_payload(employer=None, employer_confidence=0.4))
-
-    def test_rejects_identity_on_non_application(self) -> None:
-        """A newsletter cannot smuggle an employer."""
-        with pytest.raises(ValidationError):
-            ModelDecision.model_validate(_decision_payload(
-                email_type="NEWSLETTER", event_type=None, event_confidence=0.0,
-                evidence=[], employer="Google", employer_confidence=0.9,
-            ))
-
-    def test_requires_event_type_for_application(self) -> None:
-        """APPLICATION_EVENT without a controlled event type is rejected."""
-        with pytest.raises(ValidationError):
-            ModelDecision.model_validate(_decision_payload(event_type=None))
-
-    def test_requires_evidence_for_application(self) -> None:
-        """APPLICATION_EVENT without literal evidence is rejected."""
-        with pytest.raises(ValidationError):
-            ModelDecision.model_validate(_decision_payload(evidence=[]))
-
-    def test_normalizes_percentage_confidences_without_changing_probabilities(self) -> None:
-        """JSON percentages and fractions share the strict downstream [0, 1] contract."""
-        parsed = parse_model_response(json.dumps(_decision_payload(
-            confidence=100, employer_confidence=98, role_confidence=72, event_confidence=1,
-        )))
-        assert (parsed.confidence, parsed.employer_confidence,
-                parsed.role_confidence, parsed.event_confidence) == (1.0, 0.98, 0.72, 1.0)
-        assert parse_model_response(json.dumps(_decision_payload(confidence=0.72))).confidence == 0.72
-
-    @pytest.mark.parametrize("invalid", [101, -1, True, "98", float("nan")])
-    def test_rejects_invalid_json_confidence_types_and_bounds(self, invalid: object) -> None:
-        """Confidence normalization cannot coerce booleans, strings, nonfinite or out-of-range numbers."""
-        with pytest.raises((ValidationError, ValueError)):
-            parse_model_response(json.dumps(_decision_payload(confidence=invalid)))
-
-    def test_rejects_not_available_placeholder(self) -> None:
-        """Placeholder sets match the store's; 'Not available' is not an employer."""
-        with pytest.raises(ValidationError):
-            ModelDecision.model_validate(_decision_payload(employer="Not available"))
-        with pytest.raises(ValidationError):
-            ModelDecision.model_validate(
-                _decision_payload(employer="Google", role="not mentioned")
-            )
+#: A decision worded in a way no rule recognizes.
+_UNUSUAL_REJECTION = _mail(
+    "Your Acme application", "Thank you for your interest in the Data Analyst Intern role at Acme. "
+    "The team went a different way this season. We wish you the best in your search.")
 
 
-class TestModelConfidenceGates:
-    """Low-confidence or ungrounded model output abstains to review, never to rows."""
+@pytest.fixture
+def extract(mocker: "MockerFixture"):
+    """Run extraction with a scripted model response; None forbids calling the model."""
+    mocker.patch("lazy_email.llm.extractor.get_settings")
 
-    @staticmethod
-    def _extractor_with_payload(mocker: "MockerFixture", payload: dict[str, object]):
+    def run(email: EmailMessage, response: str | None, **options: bool):
+        extractor = JobApplicationExtractor(model="m", host="h", **options)
+
+        def call(_prompt: str) -> str:
+            assert response is not None, "the model must not be consulted"
+            return response
+
+        extractor._call_llm = call
+        return extractor.extract_from_email(email)
+
+    return run
+
+
+class TestModelRequest:
+    """The request keeps small models fast and on task."""
+
+    def test_thinking_is_disabled(self, mock_ollama_client: Mock, mocker: "MockerFixture") -> None:
+        """Reasoning models would otherwise spend many seconds per email before answering."""
         mocker.patch("lazy_email.llm.extractor.get_settings")
-        extractor = JobApplicationExtractor(model="qwen2.5:3b", host="http://localhost:11434")
-        extractor._call_llm = lambda _prompt: json.dumps(payload)
-        return extractor
+        mock_ollama_client.chat.return_value = {"message": {"content": _answer("rejected")}}
 
-    def test_low_relevance_confidence_is_reviewed(self, mocker: "MockerFixture") -> None:
-        """Relevance below MIN_CONFIDENCE never produces an application event."""
-        extractor = self._extractor_with_payload(
-            mocker, _decision_payload(confidence=0.4)
-        )
+        JobApplicationExtractor(model="m", host="h").extract_from_email(_UNUSUAL_REJECTION)
 
-        result = extractor.extract_from_email(_model_email())
+        assert mock_ollama_client.chat.call_args.kwargs["think"] is False
 
-        assert result.event is None
-        assert "relevance confidence" in (result.review_reason or "")
+    def test_prompt_drops_styles_and_links(self) -> None:
+        """Leaked CSS and tracking links must not crowd out the message itself."""
+        styles = " ".join(f".c{i} {{ color: #fff; }}" for i in range(40))
+        email = _mail("Update", f"{styles} We chose someone else. https://track.example/{'x' * 500}")
 
-    def test_zero_integer_confidences_are_valid_abstention(
-        self, mocker: "MockerFixture"
-    ) -> None:
-        """A model's JSON zeroes must not turn a safe abstention into a schema error."""
-        payload = _decision_payload(
-            email_type="UNKNOWN", confidence=0, reason="No current recruiting action",
-            employer=None, employer_confidence=0, role=None, role_confidence=0,
-            event_type=None, event_confidence=0, evidence=[],
-        )
-        extractor = self._extractor_with_payload(mocker, payload)
+        prompt = JobApplicationExtractor._prompt(prepare_email(email))
 
-        result = extractor.extract_from_email(_model_email())
-
-        assert result.event is None
-        assert result.review_reason == "Model relevance confidence is below threshold"
-
-    def test_low_event_confidence_is_reviewed(self, mocker: "MockerFixture") -> None:
-        """An uncertain action abstains even when the email is confidently relevant."""
-        extractor = self._extractor_with_payload(
-            mocker, _decision_payload(event_confidence=0.4)
-        )
-
-        result = extractor.extract_from_email(_model_email())
-
-        assert result.event is None
-        assert "event confidence" in (result.review_reason or "")
-
-    def test_non_verbatim_evidence_is_reviewed(self, mocker: "MockerFixture") -> None:
-        """Model evidence that is not in the current message cannot create an event."""
-        extractor = self._extractor_with_payload(
-            mocker, _decision_payload(evidence=["received your application"])
-        )
-
-        result = extractor.extract_from_email(_model_email())
-
-        assert result.event is None
-        assert "verbatim" in (result.review_reason or "")
+        assert "We chose someone else." in prompt
+        assert "color" not in prompt
+        assert "track.example" not in prompt
 
 
-class TestFooterExclusion:
-    """A boilerplate footer hit like 'unsubscribe' is not a final exclusion verdict."""
+class TestModelAnswers:
+    """The model adds outcomes the rules miss, within limits."""
 
-    @staticmethod
-    def _footer_email() -> EmailMessage:
-        """Marketing-footer wording with no deterministic recruiting action."""
-        when = datetime(2026, 2, 3, 10, 0, 0)
-        return EmailMessage(
-            message_id="footer-1",
-            subject="Engineering recruiting update",
-            content=("Hi Jordan, here is information about your interview next week.\n"
-                     "To change your preferences, unsubscribe."),
-            date_sent=when,
-            email_link="https://mail.google.com/mail/u/0/#inbox/footer-1",
-            sender="recruiting@bigcorp.com",
-        )
+    def test_rejection_the_rules_miss_is_recorded(self, extract) -> None:
+        """This is what the model is for: decisions in unfamiliar wording."""
+        assert extract(_UNUSUAL_REJECTION, None, rules_only=True).event is None
 
-    @staticmethod
-    def _extractor(mocker: "MockerFixture", payload: dict[str, object], *,
-                   rules_only: bool = False) -> JobApplicationExtractor:
-        mocker.patch("lazy_email.llm.extractor.get_settings")
-        mocker.patch("lazy_email.llm.extractor.ollama.Client")
-        extractor = JobApplicationExtractor(model="qwen2.5:3b", host="http://localhost:11434",
-                                            rules_only=rules_only)
-        extractor._call_llm = lambda _prompt: json.dumps(payload)
-        return extractor
+        decision = extract(_UNUSUAL_REJECTION, _answer("rejected", "Acme", "Data Analyst Intern"))
 
-    def test_rules_alone_would_exclude_the_email(self, mocker: "MockerFixture") -> None:
-        """Baseline: deterministic rules mark this footer email MARKETING."""
-        mocker.patch("lazy_email.llm.extractor.get_settings")
-        mocker.patch("lazy_email.llm.extractor.ollama.Client")
-        decision = JobApplicationExtractor(
-            model="m", host="h", rules_only=True
-        ).extract_from_email(self._footer_email())
+        assert decision.event is not None
+        assert decision.event.event_type == EventType.REJECTED
+        assert decision.event.employer == "Acme"
+        assert decision.event.role == "Data Analyst Intern"
+        assert decision.review_reason is None
 
-        assert decision.classification.email_type == EmailType.MARKETING
+    def test_offer_is_never_taken_from_the_model_alone(self, extract) -> None:
+        """A false offer is the costliest mistake, so it waits for review."""
+        decision = extract(_UNUSUAL_REJECTION, _answer("offer", "Acme"))
+
         assert decision.event is None
+        assert "offer" in (decision.review_reason or "").lower()
 
-    def test_rules_only_still_honors_exclusion(self, mocker: "MockerFixture") -> None:
-        """Deterministic mode never contacts the model for footer exclusions."""
-        payload = _decision_payload(
-            event_type="INTERVIEW_INVITED",
-            evidence=["information about your interview"],
-        )
-        extractor = self._extractor(mocker, payload, rules_only=True)
+    def test_rules_keep_the_outcome_they_recognize(self, extract) -> None:
+        """A model error cannot turn a clear receipt into a rejection."""
+        email = _mail("Thank you for applying to Acme", "Thank you for applying to Acme.")
 
-        result = extractor.extract_from_email(self._footer_email())
+        decision = extract(email, _answer("rejected", "Acme"))
 
-        assert result.classification.email_type == EmailType.MARKETING
-        assert result.event is None
+        assert decision.event is not None
+        assert decision.event.event_type == EventType.APPLICATION_SUBMITTED
 
+    @pytest.mark.parametrize("response", [
+        _answer("application_received", "Acme"), _answer("not_about_my_application"), "not json",
+    ])
+    def test_receipt_without_a_title_still_counts(self, extract, response: str) -> None:
+        """No model answer, good or bad, may send an untitled receipt to review."""
+        email = _mail("Thank you for applying to Acme", "Thank you for applying to Acme.")
 
-def test_nonapplication_model_identity_is_discarded_without_losing_type(
-    mocker: "MockerFixture",
-) -> None:
-    """A noisy recommendation may name a job without creating an application."""
-    mocker.patch("lazy_email.llm.extractor.get_settings")
-    extractor = JobApplicationExtractor(model="qwen2.5:3b")
-    response = _decision_payload(
-        email_type="NEWSLETTER", confidence=98, reason="A digest, not an application",
-        event_type=None, event_confidence=0, evidence=[],
-        employer="Acme", employer_confidence=90, role="Software Engineer Intern",
-        role_confidence=87, requisition_id="R-123",
-    )
-    extractor._call_llm = lambda _prompt: json.dumps(response)
-    decision = extractor.extract_from_email(_model_email("nonapp-noise"))
-    assert decision.classification.email_type == EmailType.NEWSLETTER
-    assert decision.event is None
-    assert set(decision.provenance.discarded_non_application_fields) >= {
-        "employer", "role", "requisition_id",
-    }
-    assert decision.provenance.confidence_normalizations
+        decision = extract(email, response)
 
+        assert decision.event is not None
+        assert decision.event.employer == "Acme"
+        assert decision.review_reason is None
 
-def test_eventful_nonapplication_response_remains_invalid() -> None:
-    """A contradiction carrying a recruiting action cannot be sanitized away."""
-    response = _decision_payload(
-        email_type="NEWSLETTER", event_type="OFFER", event_confidence=70,
-    )
-    with pytest.raises(ValidationError):
-        parse_model_response(json.dumps(response))
+    def test_employer_absent_from_the_email_is_not_recorded(self, extract) -> None:
+        """An invented company never creates an application."""
+        email = _mail("Update", "We went a different way this season.", "Notices <a@b.example>")
 
+        decision = extract(email, _answer("rejected", "Globex"))
 
-def test_low_model_relevance_preserves_explicit_rule_event_for_review(
-    mocker: "MockerFixture",
-) -> None:
-    """An affirmed receipt is retained even if the model cannot resolve its employer."""
-    mocker.patch("lazy_email.llm.extractor.get_settings")
-    extractor = JobApplicationExtractor(model="qwen2.5:3b")
-    response = _decision_payload(
-        email_type="UNKNOWN", confidence=35, reason="Employer missing",
-        employer=None, employer_confidence=0, role=None, role_confidence=0,
-        event_type=None, event_confidence=0, evidence=[],
-    )
-    extractor._call_llm = lambda _prompt: json.dumps(response)
-    email = _model_email("rule-preserved").model_copy(update={
-        "subject": "Application update", "content": "We've received your application.",
-        "sender": "notifications@ashbyhq.com",
-    })
-    decision = extractor.extract_from_email(email)
-    assert decision.classification.email_type == EmailType.APPLICATION_EVENT
-    assert decision.event is not None
-    assert decision.event.event_type == EventType.APPLICATION_RECEIVED
-    assert decision.review_reason
-    assert decision.provenance.model_relevance_confidence == 0.35
+        assert decision.event is None or decision.event.employer is None
+        assert decision.review_reason
+
+    def test_unrelated_mail_needs_no_review(self, extract) -> None:
+        """A clear "not about an application" settles the email."""
+        decision = extract(_mail("Survey", "Tell us about our careers site."),
+                           _answer("not_about_my_application", "Acme"))
+
+        assert decision.event is None
+        assert decision.review_reason is None
+
+    @pytest.mark.parametrize("response", [
+        "```json\n{}\n```", '{"outcome": "maybe", "company": null, "role": null}',
+        '{"outcome": "rejected"}',
+    ])
+    def test_malformed_answer_goes_to_review(self, extract, response: str) -> None:
+        """Output outside the schema is never interpreted."""
+        decision = extract(_UNUSUAL_REJECTION, response)
+
+        assert decision.event is None
+        assert decision.review_reason == "Invalid structured model response"
+
+    def test_placeholder_values_mean_unknown(self) -> None:
+        """Small models write "N/A" or an empty string instead of null."""
+        answer = ModelAnswer.model_validate_json(_answer("rejected", "N/A", ""))
+        assert (answer.company, answer.role) == (None, None)
 
 
-def test_percent_model_application_passes_current_evidence_gate(
-    mocker: "MockerFixture",
-) -> None:
-    """A percentage-valued structured response can recover literal ATS identity."""
-    mocker.patch("lazy_email.llm.extractor.get_settings")
-    extractor = JobApplicationExtractor(model="qwen2.5:3b")
-    response = _decision_payload(
-        confidence=98, employer="Acme", employer_confidence=90,
-        role="Senior Engineer", role_confidence=85, event_confidence=95,
-        evidence=["received your application"],
-    )
-    extractor._call_llm = lambda _prompt: json.dumps(response)
-    email = _model_email("percent-application").model_copy(update={
-        "subject": "Acme application update",
-        "content": "We received your application for Senior Engineer at Acme.",
-        "sender": "notifications@ashbyhq.com",
-    })
-    decision = extractor.extract_from_email(email)
-    assert decision.event is not None
-    assert decision.event.employer == "Acme"
-    assert decision.event.role == "Senior Engineer"
-    assert decision.classification.email_type == EmailType.APPLICATION_EVENT
-    assert decision.provenance.confidence_normalizations
+class TestExcludedMail:
+    """Boilerplate does not hide a decision; real newsletters stay away from the model."""
+
+    @pytest.mark.parametrize("footer", [
+        "To change your preferences, unsubscribe.", "More job matches: jobs for you at Globex.",
+    ])
+    def test_decision_with_boilerplate_is_consulted(self, extract, footer: str) -> None:
+        """Rejections often carry an unsubscribe link or a list of other jobs."""
+        email = _mail("Update from Acme", "Acme went a different way with your application for "
+                      f"Data Analyst Intern. {footer}")
+
+        assert extract(email, None, rules_only=True).event is None
+        decision = extract(email, _answer("rejected", "Acme", "Data Analyst Intern"))
+
+        assert decision.event is not None
+        assert decision.event.event_type == EventType.REJECTED
+
+    def test_job_alert_never_reaches_the_model(self, extract) -> None:
+        """Recommendations stay excluded without spending model time."""
+        email = _mail("Jobs for you", "New job matches: Data Analyst Intern at Acme.")
+        assert extract(email, None).classification.email_type == EmailType.JOB_RECOMMENDATION

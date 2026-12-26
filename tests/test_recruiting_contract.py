@@ -1404,3 +1404,32 @@ def test_outcome_wording(
     (application,) = store.applications()
     assert application.current_status == status
     assert application.role is not None and "Software Engineer Intern" in application.role
+
+
+def test_untitled_rejection_closes_the_only_open_application(store: ApplicationStore) -> None:
+    """With earlier applications already decided, a bare rejection has one possible target."""
+    _ingest_all(
+        store, _receipt("first", 0), _rejection("no", 12, "Software Developer Intern"),
+        _receipt("again", 50),
+        _email("bare", 60, thread="bare", subject="Your Application to Acme",
+               content="After reviewing your application to Acme, we have decided not to move forward."),
+    )
+    assert [app.current_status for app in store.applications()] == [ApplicationStatus.REJECTED] * 2
+
+
+def test_calendar_reminder_is_not_an_interview_invitation() -> None:
+    """Google Calendar's own domain must not become the employer."""
+    email = _email("reminder", subject="Reminder: Interview with Acme @ Mon 10:40am",
+                   sender='"pat@acme.example (Google Calendar)" <calendar-notification@google.com>',
+                   content="You have an upcoming appointment. Interview invitation.")
+    decision = JobApplicationExtractor(rules_only=True).extract_from_email(email)
+    assert decision.classification.email_type == EmailType.CALENDAR_EVENT
+    assert decision.event is None
+
+
+def test_it_roles_are_not_mistaken_for_the_pronoun() -> None:
+    """"IT Solutions Intern" is a title although "it ..." starts ordinary prose."""
+    email = _rejection("it-role", 0, "IT Solutions Intern")
+    decision = JobApplicationExtractor(rules_only=True).extract_from_email(email)
+    assert decision.event is not None
+    assert decision.event.role == "IT Solutions Intern"

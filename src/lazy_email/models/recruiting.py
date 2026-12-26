@@ -117,6 +117,7 @@ COMPANY_ALIASES: dict[str, str] = {
     "tdwilliamson": "T.D. Williamson",
     "freddiemac": "Freddie Mac",
     "sonyglobal": "Sony",
+    "sonyinteractiveentertainment": "Sony",
     "medtronic": "Medtronic",
     "nike": "Nike",
     "hersheys": "The Hershey Company",

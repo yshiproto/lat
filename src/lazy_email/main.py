@@ -155,7 +155,7 @@ def create_parser() -> argparse.ArgumentParser:
         "--model",
         type=str,
         default=None,
-        help="Ollama model to use (default: qwen2.5:3b)",
+        help="Ollama model to use (default: qwen3.5:4b)",
     )
 
     parser.add_argument(

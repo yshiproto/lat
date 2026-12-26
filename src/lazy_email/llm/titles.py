@@ -26,7 +26,7 @@ _LEAD = re.compile(
     r"assessments?\s+for|a\s+good\s+fit\s+for|team\s+at\s+[\w&.' -]{2,40}?\s+as|"
     r"job\s+application:\s*[^¶–—-]{3,60}[–—-])"
     r"\s*(?::\s*¶?|\()?\s*['\"]?\s*(?i:(?:the|our|an|a)\s+(?!following\b))?"
-    r"(?i:(?:role|position)\s+(?:of\s+)?)?"
+    r"(?i:(?:role|position)(?:\s+of)?\s*(?::\s*|\s))?"
 )
 #: Where a title ends. Case matters: "at Acme" ends one, "at" inside prose does not.
 _STOP = re.compile(

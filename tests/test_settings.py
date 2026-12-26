@@ -59,7 +59,7 @@ def test_settings_defaults_when_env_missing(monkeypatch: "MonkeyPatch") -> None:
 
     assert settings.spreadsheet_id == ""
     assert settings.sheet_name == "Sheet1"
-    assert settings.ollama_model == "qwen2.5:3b"
+    assert settings.ollama_model == "qwen3.5:4b"
     assert settings.ollama_host == "http://localhost:11434"
     assert settings.gmail_requests_per_second == 40
     assert settings.sheets_writes_per_minute == 50

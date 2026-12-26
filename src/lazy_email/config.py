@@ -50,7 +50,7 @@ class Settings(BaseSettings):
 
     # Ollama Configuration
     ollama_model: str = Field(
-        default="qwen2.5:3b",
+        default="qwen3.5:4b",
         description="Ollama model for extraction",
     )
     ollama_host: str = Field(
@@ -116,7 +116,7 @@ class Settings(BaseSettings):
         return cls(
             spreadsheet_id=os.getenv("SPREADSHEET_ID", ""),
             sheet_name=os.getenv("SHEET_NAME", "Sheet1"),
-            ollama_model=os.getenv("OLLAMA_MODEL", "qwen2.5:3b"),
+            ollama_model=os.getenv("OLLAMA_MODEL", "qwen3.5:4b"),
             ollama_host=os.getenv("OLLAMA_HOST", "http://localhost:11434"),
             gmail_requests_per_second=int(os.getenv("GMAIL_REQUESTS_PER_SECOND", "40")),
             sheets_writes_per_minute=int(os.getenv("SHEETS_WRITES_PER_MINUTE", "50")),
