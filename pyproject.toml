@@ -40,7 +40,7 @@ dev = [
 ]
 
 [project.scripts]
-lazy-email = "lazy_email.main:main"
+lat = "lazy_email.main:main"
 
 [build-system]
 requires = ["hatchling"]

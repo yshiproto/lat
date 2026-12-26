@@ -53,23 +53,23 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 # or: brew install uv
 
 # Clone and enter the project
-cd lazy-email-to-spreadsheet
+cd lat
 
 # Install dependencies (uv handles Python 3.10+ automatically)
 uv sync
 
 # Run the setup wizard (first time only)
-uv run lazy-email setup
+uv run lat setup
 
 # Run!
-uv run lazy-email --since 2025-01-01 --spreadsheet-id "https://docs.google.com/spreadsheets/d/YOUR_ID/edit"
+uv run lat --since 2025-01-01 --spreadsheet-id "https://docs.google.com/spreadsheets/d/YOUR_ID/edit"
 ```
 
 If you don't provide `--spreadsheet-id`, the tool will prompt you to paste it interactively.
 
 ### Setup Wizard
 
-`lazy-email setup` walks you through every prerequisite interactively:
+`lat setup` walks you through every prerequisite interactively:
 
 ```
 [1/5] Google Authentication
@@ -100,7 +100,7 @@ Your auth token is saved at `~/.config/lazy-email/token.json` — you won't need
 
 To re-authenticate at any time:
 ```bash
-uv run lazy-email login --reauth
+uv run lat login --reauth
 ```
 
 ---
@@ -109,28 +109,28 @@ uv run lazy-email login --reauth
 
 ```bash
 # Basic usage - just date and spreadsheet
-uv run lazy-email --since 2025-01-01 --spreadsheet-id YOUR_SPREADSHEET_URL
+uv run lat --since 2025-01-01 --spreadsheet-id YOUR_SPREADSHEET_URL
 
 # Specify sheet tab name (default: Sheet1)
-uv run lazy-email --since 2025-01-01 --spreadsheet-id YOUR_ID --sheet-name "Applications"
+uv run lat --since 2025-01-01 --spreadsheet-id YOUR_ID --sheet-name "Applications"
 
 # Use a different LLM model
-uv run lazy-email --since 2025-01-01 --spreadsheet-id YOUR_ID --model llama3:8b
+uv run lat --since 2025-01-01 --spreadsheet-id YOUR_ID --model llama3:8b
 
 # Process more emails
-uv run lazy-email --since 2025-01-01 --spreadsheet-id YOUR_ID --max-emails 200
+uv run lat --since 2025-01-01 --spreadsheet-id YOUR_ID --max-emails 200
 
 # Reset processing state AND the local application database (re-ingests all emails)
-uv run lazy-email --since 2025-01-01 --spreadsheet-id YOUR_ID --reset
+uv run lat --since 2025-01-01 --spreadsheet-id YOUR_ID --reset
 
 # Preview extracted data without writing to Sheets
-uv run lazy-email --since 2025-01-01 --dry-run
+uv run lat --since 2025-01-01 --dry-run
 
 # Use old print-based output for development/debugging
-uv run lazy-email --since 2025-01-01 --legacy-output
+uv run lat --since 2025-01-01 --legacy-output
 
 # Verbose logging
-uv run lazy-email --since 2025-01-01 -v
+uv run lat --since 2025-01-01 -v
 ```
 
 ### All CLI Options
@@ -176,7 +176,7 @@ If Ollama isn't running, the tool will ask if you want to start it automatically
 ## Development
 
 ```bash
-cd /Users/placeholder/lazy-email-to-spreadsheet
+cd /Users/placeholder/lat
 uv sync --extra dev
 uv run pytest
 ```

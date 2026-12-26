@@ -204,7 +204,7 @@ class TestPrintFunctions:
         """Test banner is printed correctly."""
         print_banner()
         captured = capsys.readouterr()
-        assert "Lazy Email to Spreadsheet" in captured.out
+        assert "Lazy Application Tracker" in captured.out
         assert "Gmail → Google Sheets" in captured.out
 
     def test_print_step(self, capsys):

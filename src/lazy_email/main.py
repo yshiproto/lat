@@ -1,4 +1,4 @@
-"""CLI entry point for lazy-email-to-spreadsheet.
+"""CLI entry point for the Lazy Application Tracker (``lat``).
 
 This module provides the command-line interface for processing Gmail emails,
 extracting job application data using a local LLM, and writing to Google Sheets.
@@ -119,9 +119,9 @@ def create_parser() -> argparse.ArgumentParser:
         Configured ArgumentParser.
     """
     parser = argparse.ArgumentParser(
-        prog="lazy-email",
+        prog="lat",
         description="Extract job application data from Gmail and populate Google Sheets.",
-        epilog="Example: lazy-email --since 2025-01-01 --spreadsheet-id YOUR_ID --sheet-name 'Applications'",
+        epilog="Example: lat --since 2025-01-01 --spreadsheet-id YOUR_ID --sheet-name 'Applications'",
     )
 
     parser.add_argument(
@@ -208,7 +208,7 @@ def create_parser() -> argparse.ArgumentParser:
 def print_banner() -> None:
     """Print application banner."""
     print("\n" + "=" * 60)
-    print("  📧 Lazy Email to Spreadsheet")
+    print("  📧 Lazy Application Tracker")
     print("  Extract job applications from Gmail → Google Sheets")
     print("=" * 60 + "\n")
 
@@ -734,10 +734,10 @@ def process_emails(
 
 
 def _handle_login_command(args: list[str]) -> int:
-    """Handle ``lazy-email login [--reauth]``."""
+    """Handle ``lat login [--reauth]``."""
     import argparse as _ap
 
-    parser = _ap.ArgumentParser(prog="lazy-email login")
+    parser = _ap.ArgumentParser(prog="lat login")
     parser.add_argument(
         "--reauth",
         action="store_true",
@@ -756,7 +756,7 @@ def _handle_login_command(args: list[str]) -> int:
 
 
 def _handle_setup_command(_args: list[str]) -> int:
-    """Handle ``lazy-email setup``."""
+    """Handle ``lat setup``."""
     from lazy_email.setup_wizard import run_setup_wizard
 
     return run_setup_wizard()

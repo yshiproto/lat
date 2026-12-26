@@ -1,8 +1,8 @@
-"""Interactive setup wizard for lazy-email.
+"""Interactive setup wizard for the Lazy Application Tracker.
 
 Guides new users through all prerequisites in one command:
 
-    lazy-email setup
+    lat setup
 
 Checks in order:
   1. Google authentication (credentials.json + OAuth flow)
@@ -309,7 +309,7 @@ def _verify_connections(step: int, total: int) -> bool:
 def run_setup_wizard() -> int:
     """Run the interactive setup wizard. Returns 0 on full success, 1 otherwise."""
     print("\n" + "=" * 60)
-    print("  📧 Lazy Email — Setup Wizard")
+    print("  📧 Lazy Application Tracker — Setup Wizard")
     print("=" * 60)
     print("\nChecking all prerequisites. Follow the prompts.\n")
 
@@ -339,10 +339,10 @@ def run_setup_wizard() -> int:
 
     if all(results.values()):
         print("\n  ✓ Setup complete! You're ready to run:")
-        print("    lazy-email --since 2025-01-01\n")
+        print("    lat --since 2025-01-01\n")
         return 0
 
     failed = [name for name, ok in results.items() if not ok]
     print(f"\n  ✗ Needs attention: {', '.join(failed)}")
-    print("  Re-run 'lazy-email setup' after fixing these.\n")
+    print("  Re-run 'lat setup' after fixing these.\n")
     return 1
