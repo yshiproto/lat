@@ -1,15 +1,19 @@
-"""Google Sheets API client for the application-centric tracker tab.
+"""Google Sheets API client for the application tracker and its dashboard.
 
 This module provides a high-level interface to the Google Sheets API for
 syncing persistent job-application entities (one row per application) with
-automatic batching to respect rate limits.
+automatic batching to respect rate limits. Layout and styling live in
+:mod:`lazy_email.sheets.tracker` and :mod:`lazy_email.sheets.dashboard`.
 """
 
+import hashlib
+import json
 import logging
 import re
 import time
 from collections.abc import Sequence
 from datetime import datetime, timezone
+from typing import Any
 
 from googleapiclient.discovery import Resource
 from googleapiclient.errors import HttpError
@@ -23,29 +27,24 @@ from tenacity import (
 from lazy_email.auth.google_auth import get_sheets_service
 from lazy_email.config import get_settings
 from lazy_email.models.recruiting import Application
+from lazy_email.sheets.dashboard import CHART_IDS, DASHBOARD_SHEET_ID, dashboard_requests
+from lazy_email.sheets.style import CellValue, resize, write_cells
+from lazy_email.sheets.tracker import (
+    APP_ID_COL,
+    ROW_PIXELS,
+    ROW_STYLE_VERSION,
+    SOURCES_COL,
+    TRACKER_HEADERS,
+    application_cells,
+    application_to_row,
+    tracker_style_requests,
+)
 
 logger = logging.getLogger(__name__)
 
-#: One row per persistent application; column order defines the tracker layout.
-TRACKER_HEADERS: list[str] = [
-    "Company",
-    "Role",
-    "Location",
-    "Date Applied",
-    "Current Status",
-    "Last Updated",
-    "Latest Event",
-    "Requisition ID",
-    "Application ID",
-    "Confidence / Review Flag",
-    "Source / Notes",
-    "Most Recent Email",
-    "Original Application Email",
-]
-
-APP_ID_COL = TRACKER_HEADERS.index("Application ID")  # 0-based -> column I
-
-_GMAIL_LINK = "https://mail.google.com/mail/u/0/#inbox/{message_id}"
+#: Tab metadata recording what was last rendered, so unchanged tabs are not rewritten.
+_STYLE_KEY = "lazy-email-tracker-style"
+_DASHBOARD_KEY = "lazy-email-dashboard"
 
 
 def _column_letter(index: int) -> str:
@@ -61,38 +60,65 @@ def _column_letter(index: int) -> str:
 _TRACKER_RANGE = f"A:{_column_letter(len(TRACKER_HEADERS) - 1)}"
 
 
-def application_to_row(application: Application) -> list[str]:
-    """Render a persistent application as one tracker row.
+def _fingerprint(content: object) -> str:
+    """Hash rendered content for change detection."""
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
 
-    Args:
-        application: The application entity to project.
 
-    Returns:
-        Cell values in :data:`TRACKER_HEADERS` order. Unknown values stay
-        blank instead of receiving fabricated placeholders.
-    """
-    source_ids = application.source_message_ids
-    recent = _GMAIL_LINK.format(message_id=source_ids[-1]) if source_ids else ""
-    origin = _GMAIL_LINK.format(message_id=source_ids[0]) if source_ids else ""
-    if application.review_required:
-        flag = f"REVIEW ({application.confidence:.2f})"
-    else:
-        flag = f"{application.confidence:.2f}"
-    return [
-        application.company,
-        application.role or "",
-        application.location or "",
-        application.date_applied.strftime("%Y-%m-%d") if application.date_applied else "",
-        application.current_status.value,
-        application.last_updated.strftime("%Y-%m-%d %H:%M"),
-        application.latest_event.value,
-        application.requisition_id or "",
-        application.application_id,
-        flag,
-        ", ".join(source_ids),
-        recent,
-        origin,
-    ]
+def _same_row(old: list[CellValue], new: list[CellValue]) -> bool:
+    """Compare rows, tolerating float noise in date serials (well under a minute)."""
+    return len(old) == len(new) and all(
+        abs(a - b) < 1e-5
+        if isinstance(a, (int, float)) and isinstance(b, (int, float))
+        else a == b
+        for a, b in zip(old, new, strict=True)
+    )
+
+
+def _index_rows(
+    rows: list[tuple[int, list[CellValue]]],
+) -> dict[str, tuple[int, list[CellValue]]]:
+    """Index tracker rows by Application ID, padding each to the full layout."""
+    tracked: dict[str, tuple[int, list[CellValue]]] = {}
+    for row_index, row in rows:
+        padded = row + [""] * (len(TRACKER_HEADERS) - len(row))
+        app_id = str(padded[APP_ID_COL]).strip()
+        if app_id:
+            tracked[app_id] = (row_index, padded)
+    return tracked
+
+
+def _find_metadata(sheet: dict[str, Any], key: str) -> dict[str, Any]:
+    """Return the tab's metadata entry for ``key``, or an empty dict."""
+    entries = sheet.get("developerMetadata", [])
+    return next((entry for entry in entries if entry.get("metadataKey") == key), {})
+
+
+def _metadata_request(
+    sheet: dict[str, Any], sheet_id: int, key: str, value: str
+) -> dict[str, Any]:
+    """Build the request that creates or replaces one tab metadata value."""
+    existing = _find_metadata(sheet, key)
+    if existing:
+        return {
+            "updateDeveloperMetadata": {
+                "dataFilters": [
+                    {"developerMetadataLookup": {"metadataId": existing["metadataId"]}}
+                ],
+                "developerMetadata": {"metadataValue": value},
+                "fields": "metadataValue",
+            }
+        }
+    return {
+        "createDeveloperMetadata": {
+            "developerMetadata": {
+                "metadataKey": key,
+                "metadataValue": value,
+                "location": {"sheetId": sheet_id},
+                "visibility": "DOCUMENT",
+            }
+        }
+    }
 
 
 class SheetsClientError(Exception):
@@ -112,7 +138,7 @@ class SheetsClient:
         service: Authenticated Sheets API service.
         spreadsheet_id: Target spreadsheet ID.
         sheet_name: Tracker tab name.
-        batch_size: Rows per append batch.
+        batch_size: Rows per write batch.
     """
 
     def __init__(
@@ -241,44 +267,72 @@ class SheetsClient:
     def ensure_tracker_tab(self) -> None:
         """Create the tracker tab with headers if missing; validate if present.
 
-        Refuses to touch an existing tab whose header row is neither empty nor
-        exactly the application-tracker layout, so the legacy five-column
-        tracker is never overwritten or extended.
+        Sorting the whole tab moves the header in among the data, so a complete
+        tracker header found on another row is moved back to the top. Any other
+        non-empty layout is refused, so the legacy five-column tracker is never
+        overwritten or extended.
 
         Raises:
             SheetsClientError: If metadata/reads fail or the tab layout clashes.
         """
-        titles = self._sheet_titles()
-        if self.sheet_name in titles:
+        sheets = {sheet["properties"]["title"]: sheet for sheet in self._read_sheets()}
+        if self.sheet_name in sheets:
             header = self._read_header_row()
             nonempty = [cell for cell in header if cell and cell.strip()]
             if nonempty and header != TRACKER_HEADERS:
-                raise SheetsClientError(
-                    f"Tab '{self.sheet_name}' has an incompatible header row; "
-                    "refusing to write the application tracker there. "
-                    "Use --sheet-name to choose a new tab."
+                displaced = next(
+                    (index for index, row in self.read_tracker_rows() if row == TRACKER_HEADERS),
+                    None,
                 )
+                if displaced is None:
+                    raise SheetsClientError(
+                        f"Tab '{self.sheet_name}' has an incompatible header row; "
+                        "refusing to write the application tracker there. "
+                        "Use --sheet-name to choose a new tab."
+                    )
+                self._batch_update([{
+                    "moveDimension": {
+                        "source": {
+                            "sheetId": sheets[self.sheet_name]["properties"]["sheetId"],
+                            "dimension": "ROWS",
+                            "startIndex": displaced - 1,
+                            "endIndex": displaced,
+                        },
+                        "destinationIndex": 0,
+                    }
+                }])
+                logger.info(f"Moved tracker header from row {displaced} back to row 1")
             if not nonempty:
                 self.write_headers()
             return
         try:
-            self._wait_for_rate_limit()
-            self._execute(
-                self.service.spreadsheets().batchUpdate(
-                    spreadsheetId=self.spreadsheet_id,
-                    body={"requests": [{"addSheet": {"properties": {"title": self.sheet_name}}}]},
-                )
-            )
+            self._batch_update([{"addSheet": {"properties": {"title": self.sheet_name}}}])
         except SheetsClientError as e:
             raise SheetsClientError(f"Failed to create tab {self.sheet_name}: {e}") from e
         self.write_headers()
         logger.info(f"Created tracker tab: {self.sheet_name}")
 
-    def _sheet_titles(self) -> list[str]:
-        """Read the spreadsheet's tab titles.
+    def _batch_update(self, requests: list[dict[str, Any]]) -> None:
+        """Apply requests atomically in one rate-limited write.
+
+        Args:
+            requests: Sheets API ``Request`` objects, applied in order.
+
+        Raises:
+            SheetsClientError: If the write fails.
+        """
+        self._wait_for_rate_limit()
+        self._execute(
+            self.service.spreadsheets().batchUpdate(
+                spreadsheetId=self.spreadsheet_id, body={"requests": requests}
+            )
+        )
+
+    def _read_sheets(self) -> list[dict[str, Any]]:
+        """Read metadata for every tab.
 
         Returns:
-            List of tab titles.
+            API ``Sheet`` objects without cell data.
 
         Raises:
             SheetsClientError: If metadata read fails.
@@ -289,7 +343,7 @@ class SheetsClient:
             )
         except HttpError as e:
             raise SheetsClientError(f"Failed to read spreadsheet metadata: {e}") from e
-        return [s.get("properties", {}).get("title", "") for s in result.get("sheets", [])]
+        return result.get("sheets", [])
 
     def write_headers(self) -> None:
         """Write the tracker header row.
@@ -307,7 +361,7 @@ class SheetsClient:
             )
         )
 
-    def read_tracker_rows(self) -> list[tuple[int, list[str]]]:
+    def read_tracker_rows(self) -> list[tuple[int, list[CellValue]]]:
         """Read all data rows (excluding header) with their physical row indices.
 
         Returns:
@@ -318,15 +372,15 @@ class SheetsClient:
             SheetsClientError: If the read fails.
         """
         try:
-            # Rows are written with valueInputOption="RAW" (plain text), so the
-            # default FORMATTED_VALUE read returns them verbatim. Do not pass a
-            # valueRenderOption here unless it is one the API actually accepts.
+            # Unformatted values return dates as the serials they were written
+            # as, independent of the column's display format.
             result = (
                 self.service.spreadsheets()
                 .values()
                 .get(
                     spreadsheetId=self.spreadsheet_id,
                     range=f"{self.sheet_name}!{_TRACKER_RANGE}",
+                    valueRenderOption="UNFORMATTED_VALUE",
                 )
                 .execute()
             )
@@ -335,7 +389,7 @@ class SheetsClient:
         values = result.get("values", [])
         return [(i, row) for i, row in enumerate(values[1:], start=2)]
 
-    def get_tracked_applications(self) -> dict[str, tuple[int, list[str]]]:
+    def get_tracked_applications(self) -> dict[str, tuple[int, list[CellValue]]]:
         """Index existing tracker rows by Application ID.
 
         Returns:
@@ -344,13 +398,7 @@ class SheetsClient:
         Raises:
             SheetsClientError: If the read fails.
         """
-        tracked: dict[str, tuple[int, list[str]]] = {}
-        for row_index, row in self.read_tracker_rows():
-            padded = row + [""] * (len(TRACKER_HEADERS) - len(row))
-            app_id = padded[APP_ID_COL].strip()
-            if app_id:
-                tracked[app_id] = (row_index, padded)
-        return tracked
+        return _index_rows(self.read_tracker_rows())
 
     def sync_applications(self, applications: Sequence[Application]) -> dict[str, int]:
         """Project persistent applications onto the tracker tab in place.
@@ -359,7 +407,8 @@ class SheetsClient:
         only for application IDs not present on the tab. A repeated projection
         of unchanged state writes nothing. Rows on the tab whose application ID
         is absent from the store are reported as ``orphaned`` and never deleted
-        automatically.
+        automatically. Tab styling and the dashboard are refreshed afterwards,
+        so a failure there leaves the synced rows in place for the next run.
 
         Args:
             applications: Current application entities from the store.
@@ -371,51 +420,77 @@ class SheetsClient:
             SheetsClientError: If a read or write fails.
         """
         self.ensure_tracker_tab()
-        tracked = self.get_tracked_applications()
+        sheets = {sheet["properties"]["title"]: sheet for sheet in self._read_sheets()}
+        tab = sheets[self.sheet_name]
+        sheet_id = tab["properties"]["sheetId"]
+        rows = self.read_tracker_rows()
+        tracked = _index_rows(rows)
+        superseded = self._adopt_renamed_rows(tracked, applications)
+        next_row = rows[-1][0] + 1 if rows else 2
 
-        updates: list[tuple[int, list[str]]] = []
-        new_rows: list[list[str]] = []
-        unchanged = 0
+        style = tracker_style_requests(sheet_id, applications)
+        style_mark = _fingerprint([ROW_STYLE_VERSION, style])
+        restyle = _find_metadata(tab, _STYLE_KEY).get("metadataValue") != style_mark
 
+        writes: list[tuple[int, Application]] = []
+        updated = appended = unchanged = 0
         for app in applications:
-            row = application_to_row(app)
             existing = tracked.get(app.application_id)
             if existing is None:
-                new_rows.append(row)
+                writes.append((next_row, app))
+                next_row += 1
+                appended += 1
                 continue
             row_index, old_row = existing
             # Any column difference rewrites the row; the projection is the source
             # of truth for the whole row, not just status and timestamp.
-            if old_row == row:
+            if _same_row(old_row, application_to_row(app)):
                 unchanged += 1
-                continue
-            updates.append((row_index, row))
+                if not restyle:
+                    continue
+            else:
+                updated += 1
+            writes.append((row_index, app))
 
-        for row_index, row in updates:
-            self._wait_for_rate_limit()
-            self._execute(
-                self.service.spreadsheets().values().update(
-                    spreadsheetId=self.spreadsheet_id,
-                    range=f"{self.sheet_name}!A{row_index}:{_column_letter(len(row) - 1)}{row_index}",
-                    valueInputOption="RAW",
-                    body={"values": [row]},
-                )
-            )
-            logger.info(f"Updated application row {row_index}: {row[APP_ID_COL]}")
+        row_count = tab["properties"]["gridProperties"]["rowCount"]
+        missing_rows = next_row - 1 - row_count
+        if missing_rows > 0:
+            self._batch_update([
+                {
+                    "appendDimension": {
+                        "sheetId": sheet_id, "dimension": "ROWS", "length": missing_rows,
+                    }
+                },
+                resize(sheet_id, "ROWS", row_count, None, ROW_PIXELS),
+            ])
 
-        for i in range(0, len(new_rows), self.batch_size):
-            batch = new_rows[i : i + self.batch_size]
-            self._wait_for_rate_limit()
-            self._execute(
-                self.service.spreadsheets().values().append(
-                    spreadsheetId=self.spreadsheet_id,
-                    range=f"{self.sheet_name}!A:{_column_letter(len(TRACKER_HEADERS) - 1)}",
-                    valueInputOption="RAW",
-                    insertDataOption="INSERT_ROWS",
-                    body={"values": batch},
-                )
-            )
-            logger.info(f"Appended {len(batch)} application rows")
+        for i in range(0, len(writes), self.batch_size):
+            batch = writes[i : i + self.batch_size]
+            self._batch_update([
+                write_cells(sheet_id, row_index - 1, [application_cells(app)])
+                for row_index, app in batch
+            ])
+            logger.info(f"Wrote {len(batch)} application rows")
+
+        if superseded:
+            # Bottom-up, so earlier deletions never shift the remaining indices.
+            self._batch_update([
+                {
+                    "deleteDimension": {
+                        "range": {
+                            "sheetId": sheet_id, "dimension": "ROWS",
+                            "startIndex": row_index - 1, "endIndex": row_index,
+                        }
+                    }
+                }
+                for row_index in sorted(superseded, reverse=True)
+            ])
+            logger.info(f"Removed {len(superseded)} rows merged into other applications")
+
+        if restyle:
+            self._style_tracker(tab, style, style_mark)
+        if applications:
+            self._refresh_dashboard(sheets, applications)
 
         known_ids = {app.application_id for app in applications}
         orphaned = [app_id for app_id in tracked if app_id not in known_ids]
@@ -426,11 +501,125 @@ class SheetsClient:
             )
 
         return {
-            "updated": len(updates),
-            "appended": len(new_rows),
+            "updated": updated,
+            "appended": appended,
             "unchanged": unchanged,
             "orphaned": len(orphaned),
         }
+
+    @staticmethod
+    def _adopt_renamed_rows(
+        tracked: dict[str, tuple[int, list[CellValue]]], applications: Sequence[Application]
+    ) -> list[int]:
+        """Resolve rows whose application was re-identified from the same emails.
+
+        An application's ID follows its earliest email, so discovering an older
+        email renames it, and two applications can merge. The old row is re-keyed
+        in ``tracked`` when its successor has no row yet; otherwise it is redundant.
+
+        Args:
+            tracked: Rows by application ID; updated in place.
+            applications: Current applications.
+
+        Returns:
+            Row indices to delete because another row now covers their emails.
+        """
+        owners = {
+            message_id: app.application_id
+            for app in applications for message_id in app.source_message_ids
+        }
+        current = {app.application_id for app in applications}
+        redundant: list[int] = []
+        for app_id in [app_id for app_id in tracked if app_id not in current]:
+            row_index, row = tracked[app_id]
+            sources = [part for part in str(row[SOURCES_COL]).split(", ") if part]
+            successors = {owners.get(source) for source in sources}
+            if not successors or None in successors:
+                continue
+            del tracked[app_id]
+            successor = owners[sources[0]]
+            if successor in tracked:
+                redundant.append(row_index)
+            else:
+                tracked[successor] = (row_index, row)
+        return redundant
+
+    def _style_tracker(
+        self, tab: dict[str, Any], style: list[dict[str, Any]], style_mark: str
+    ) -> None:
+        """Apply tab-level tracker styling and record that it was applied.
+
+        Args:
+            tab: Tracker tab metadata.
+            style: Requests from :func:`tracker_style_requests`.
+            style_mark: Fingerprint stored on the tab.
+
+        Raises:
+            SheetsClientError: If the write fails.
+        """
+        sheet_id = tab["properties"]["sheetId"]
+        requests = list(style)
+        # Replacing an existing filter would discard the user's filter and sort.
+        if "basicFilter" not in tab:
+            requests.append({
+                "setBasicFilter": {
+                    "filter": {
+                        "range": {
+                            "sheetId": sheet_id,
+                            "startRowIndex": 0,
+                            "startColumnIndex": 0,
+                            "endColumnIndex": len(TRACKER_HEADERS),
+                        }
+                    }
+                }
+            })
+        requests.append(_metadata_request(tab, sheet_id, _STYLE_KEY, style_mark))
+        self._batch_update(requests)
+
+    def _refresh_dashboard(
+        self, sheets: dict[str, dict[str, Any]], applications: Sequence[Application]
+    ) -> None:
+        """Redraw the dashboard tab if its content changed, creating it if missing.
+
+        The tab is recognized by its fixed sheet ID, so an unrelated tab that
+        happens to be called "Dashboard" is never touched.
+
+        Args:
+            sheets: Tab metadata by title.
+            applications: Every tracked application; must not be empty.
+
+        Raises:
+            SheetsClientError: If the write fails.
+        """
+        content = dashboard_requests(applications)
+        mark = _fingerprint(content)
+        tab = next(
+            (s for s in sheets.values() if s["properties"]["sheetId"] == DASHBOARD_SHEET_ID),
+            None,
+        )
+        setup: list[dict[str, Any]]
+        if tab is None:
+            tab = {}
+            title = "Dashboard" if "Dashboard" not in sheets else "Applications Dashboard"
+            setup = [{
+                "addSheet": {
+                    "properties": {"sheetId": DASHBOARD_SHEET_ID, "title": title, "index": 0}
+                }
+            }]
+        elif _find_metadata(tab, _DASHBOARD_KEY).get("metadataValue") == mark:
+            return
+        else:
+            setup = [
+                {"deleteEmbeddedObject": {"objectId": chart["chartId"]}}
+                for chart in tab.get("charts", [])
+                if chart["chartId"] in CHART_IDS
+            ]
+        self._batch_update([
+            *setup,
+            *content,
+            _metadata_request(tab, DASHBOARD_SHEET_ID, _DASHBOARD_KEY, mark),
+        ])
+        logger.info("Refreshed dashboard")
 
     def verify_connection(self) -> bool:
         """Verify connection to the spreadsheet.

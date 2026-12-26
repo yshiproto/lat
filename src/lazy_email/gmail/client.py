@@ -256,9 +256,10 @@ class GmailClient:
             until_date: Optional date in YYYY-MM-DD format to filter emails (exclusive).
 
         Returns:
-            Gmail query string (e.g., 'category:primary after:2025/12/01 before:2025/12/31').
+            Gmail query covering Primary, Updates (where Gmail files most application
+            receipts and decisions), and sent mail.
         """
-        query_parts = ["category:primary"]
+        query_parts = ["{category:primary category:updates in:sent}"]
 
         if since_date:
             # Convert YYYY-MM-DD to YYYY/MM/DD for Gmail query
@@ -324,6 +325,7 @@ class GmailClient:
                 received_at=received_at,
                 thread_id=message.get("threadId"),
                 labels=tuple(message.get("labelIds", [])),
+                recipient=_extract_header_value(headers, "To"),
             )
         except KeyError as e:
             raise GmailClientError(f"Missing required field in message: {e}") from e
@@ -334,7 +336,7 @@ class GmailClient:
         until_date: str | None = None,
         max_results: int | None = None,
     ) -> list[EmailMessage]:
-        """Fetch emails from primary inbox with optional date filter.
+        """Fetch primary, updates, and sent emails with optional date filter.
 
         Args:
             since_date: Optional date in YYYY-MM-DD format. Only emails

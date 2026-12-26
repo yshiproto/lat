@@ -48,6 +48,7 @@ PROVIDER_DOMAINS: dict[str, str] = {
     "codesignal.com": "CodeSignal",
     "codility.com": "Codility",
     "hirevue.com": "HireVue",
+    "icims.com": "iCIMS",
 }
 EMPLOYER_DOMAINS: dict[str, str] = {
     "ibm.com": "IBM",
@@ -65,7 +66,15 @@ EMPLOYER_DOMAINS: dict[str, str] = {
     "imc.com": "IMC",
     "deshaw.com": "D. E. Shaw",
     "godaddy.com": "GoDaddy",
+    "hudson-trading.com": "Hudson River Trading",
+    "honeywell.com": "Honeywell",
+    "sony.com": "Sony",
+    "chicagotrading.com": "Chicago Trading Company",
+    "intelligencecareers.gov": "National Security Agency",
     "americanexpress.com": "American Express",
+    "amazon.com": "Amazon",
+    "amazon.jobs": "Amazon",
+    "gs.com": "Goldman Sachs",
 }
 MIN_CONFIDENCE = 0.60
 _TEXT_LIMIT = 20000
@@ -214,6 +223,7 @@ class PreparedEmail:
     platform: str | None
     links: tuple[str, ...]
     sent: bool
+    recipient: str = ""
 
 
 def prepare_email(email: EmailMessage) -> PreparedEmail:
@@ -244,6 +254,7 @@ def prepare_email(email: EmailMessage) -> PreparedEmail:
         platform=platform,
         links=links,
         sent="SENT" in email.labels,
+        recipient=email.recipient,
     )
 
 
@@ -264,7 +275,7 @@ class EventSignal:
 
 
 _EVENT_PATTERNS: tuple[tuple[str, EventType, str], ...] = (
-    ("EVENT_OFFER_ACCEPTED", EventType.OFFER_ACCEPTED, r"(?:your (?:acceptance of (?:our|the) offer|offer acceptance)|you have accepted (?:our|the) offer)"),
+    ("EVENT_OFFER_ACCEPTED", EventType.OFFER_ACCEPTED, r"(?:your (?:acceptance of (?:our|the) offer|offer acceptance)|you have accepted (?:our|the) offer|we're so glad you'd like to join us)"),
     ("EVENT_OFFER_DECLINED", EventType.OFFER_DECLINED, r"(?:you (?:have )?declined (?:our|the) offer|confirm.{0,30}your decision to decline)"),
     ("EVENT_EXPLICIT_WITHDRAWAL", EventType.WITHDRAWN, r"(?:your application (?:has been|was) withdrawn|you have withdrawn your application)"),
     ("EVENT_EXPLICIT_REJECTION", EventType.REJECTED, r"(?:we(?: have|'ve)? (?:decided|regret) not to (?:move forward|proceed)|we(?: have|'ve)? made the (?:difficult )?decision (?:not to|to not) (?:move forward|proceed)|we (?:will not|won't|are unable to) (?:be )?(?:mov(?:e|ing) forward|proceed(?:ing)?) (?:with|in)|will not be moving forward with your (?:application|candidacy)|you (?:are|were|will) not (?:be |being )?(?:selected|considered)|your (?:application|candidacy) (?:was|has been|is) (?:unsuccessful|rejected)|not being considered further|(?:we have|we've) (?:(?:decided|chosen) to (?:proceed|move forward) with|selected) other candidates|decided to (?:proceed|move forward) with other candidates|(?:this|the) (?:role|position) (?:wasn't|was not|isn't|is not) the right fit for you|we (?:don't|do not) have a match for your (?:particular )?skill set)"),
@@ -291,9 +302,9 @@ _EVENT_PATTERNS: tuple[tuple[str, EventType, str], ...] = (
      r"(?:we are no longer hiring for this position|"
      r"(?:this|the) position (?:of [^.\n]{4,100} )?has been (?:canceled|cancelled)|"
      r"(?:this|the) position has now been filled)"),
-    ("EVENT_EXPLICIT_OFFER", EventType.OFFER, r"(?:congratulations on your (?:job |employment )?offer|(?:review|sign|attached is|enclosed is|your) (?:your |the )?(?:job |employment )?offer letter|we(?: are|'re) (?:pleased|delighted|excited) to offer you (?:the |a |an )?(?:(?:position|role|job|employment)\b|[^.!;\n]{1,100}\b(?:role|position)\b))"),
+    ("EVENT_EXPLICIT_OFFER", EventType.OFFER, r"(?:congratulations (?:again )?on your (?:job |employment )?offer|(?:review|sign|attached is|enclosed is|your) (?:your |the )?(?:job |employment )?offer letter|we(?: are|'re) (?:pleased|delighted|excited|thrilled) to offer you (?:the |a |an )?(?:(?:position|role|job|employment)\b|[^.!;\n]{1,100}\b(?:role|position|internship)\b)|respond to your [\w&.' -]{2,40} offer summary)"),
     ("EVENT_FINAL_ROUND_COMPLETED", EventType.FINAL_ROUND_COMPLETED, r"(?:thank(?:s| you) for (?:attending|completing|participating in) (?:your |the |our )?(?:final[- ]round|power day)|you (?:have )?completed (?:your |the )?(?:final[- ]round|power day))"),
-    ("EVENT_FINAL_ROUND_INVITE", EventType.FINAL_ROUND_INVITED, r"(?:(?:invite|invited|inviting|invitation|schedule|scheduled|scheduling|selected|advance|advancing).{0,90}(?:final[- ]round|power day)|(?:final[- ]round|power day).{0,60}(?:invitation|invite|scheduling))"),
+    ("EVENT_FINAL_ROUND_INVITE", EventType.FINAL_ROUND_INVITED, r"(?:(?:invite|invited|inviting|invitation|schedule|scheduled|scheduling|selected|advance|advancing).{0,90}(?:final[- ]round|power day|superday)|(?:final[- ]round|power day|superday).{0,60}(?:invitation|invite|scheduling))"),
     ("EVENT_ASSESSMENT_COMPLETED", EventType.ASSESSMENT_COMPLETED, r"(?:thank(?:s| you) for completing (?:your |the |our )?(?:online |technical |coding |pre-employment )?assessment|thanks? for completing.{0,120}\bassessment|you (?:have )?completed (?:your |the )?(?:online |technical |coding )?assessment|(?:assessment|test) (?:results|submission) (?:have been |were )?received)"),
     ("EVENT_NAMED_ASSESSMENT_COMPLETED", EventType.ASSESSMENT_COMPLETED,
      r"thank(?:s| you) for (?:your interest in [^.\n]{0,70} and for )?"
@@ -308,7 +319,8 @@ _EVENT_PATTERNS: tuple[tuple[str, EventType, str], ...] = (
     ("EVENT_INTERVIEW_SCHEDULED", EventType.INTERVIEW_SCHEDULED, r"(?:your (?:(?:technical|video|onsite|on-site|final[- ]round) )?interview (?:is |has been )?(?:scheduled|confirmed)|(?:interview confirmation|confirmed interview)|we have scheduled your interview)"),
     ("EVENT_INTERVIEW_INVITE", EventType.INTERVIEW_INVITED, r"(?:(?:invite|invited|invitation|availability).{0,75}(?:interview)|(?:schedule|scheduling)\s+(?:a |an |your |the )?(?:technical |video |onsite |on-site )?interview|(?:interview).{0,60}(?:invitation|availability|invite)|complete (?:a |your |the )?(?:one-way|recorded|video) interview)"),
     ("EVENT_ADVANCED_TO_INTERVIEW", EventType.INTERVIEW_INVITED,
-     r"your application has advanced to selected for (?:round \d+ |the first round )?interview"),
+     r"(?:your application has advanced to selected for (?:round \d+ |the first round )?interview|"
+     r"you are moving forward to the interview stage)"),
     ("EVENT_QUESTIONNAIRE", EventType.QUESTIONNAIRE, r"(?:complete|submit|fill out).{0,45}(?:application |candidate |recruiting )?questionnaire|copy and paste\s+(?:the|these|your)\s+questions"),
     ("EVENT_RECRUITER_QUESTIONS", EventType.QUESTIONNAIRE,
      r"your recruiter has some questions about your application"),
@@ -333,10 +345,36 @@ _EVENT_PATTERNS: tuple[tuple[str, EventType, str], ...] = (
     ("EVENT_APPLICATION_VERIFICATION", EventType.OTHER_APPLICATION_EVENT, r"verify your email address and move to the next application step"),
     ("EVENT_INTERVIEW_FOLLOW_UP", EventType.FOLLOW_UP, r"(?:your interview with [^.\n]{2,80}? is (?:tomorrow|just around the corner)|we(?:'re| are) \d+ days? away from your interview|your interview results\s+for [^.\n]{3,90} (?:have been|were) processed|we are unable to expedite your recruitment process)"),
 )
+_SENT_OFFER = r"(?:my|your|the|this) (?:job |employment |internship )?offer\b"
 _SENT_PATTERNS: tuple[tuple[str, EventType, str], ...] = (
     ("EVENT_SENT_WITHDRAWAL", EventType.WITHDRAWN, r"\bI(?:(?: have|'ve)? withdrawn| (?:hereby |have decided to |am writing to )?withdraw) (?:my|the) application\b"),
-    ("EVENT_SENT_OFFER_ACCEPTED", EventType.OFFER_ACCEPTED, r"\bI(?:(?: have|'ve)? accepted| (?:hereby |am (?:pleased|happy|delighted) to |have decided to |am writing to )?accept) (?:your|the|this) (?:job |employment )?offer\b"),
-    ("EVENT_SENT_OFFER_DECLINED", EventType.OFFER_DECLINED, r"\bI(?:(?: have|'ve)? declined| (?:hereby |have decided to |must |am writing to )?decline) (?:your|the|this) (?:job |employment )?offer\b"),
+    ("EVENT_SENT_POLITE_WITHDRAWAL", EventType.WITHDRAWN,
+     r"\bI (?:would like to |must |have to |have decided to )?(?:respectfully |formally )?withdraw "
+     r"(?:my (?:application|candidacy)|from (?:the|this|your|further|consideration)\b)"),
+    ("EVENT_SENT_OFFER_ACCEPTED", EventType.OFFER_ACCEPTED,
+     r"\bI(?:(?: have|'ve)?(?: just)?(?: officially| formally)?(?: signed and)? accepted|"
+     r" (?:hereby |am (?:pleased|happy|delighted|excited|thrilled) to |have decided to |am writing to )?accept) "
+     + _SENT_OFFER),
+    ("EVENT_SENT_OFFER_DECLINED", EventType.OFFER_DECLINED, r"\bI(?:(?: have|'ve)? declined| (?:hereby |have decided to |must |am writing to )?decline) " + _SENT_OFFER),
+    ("EVENT_SENT_POLITE_DECLINE", EventType.OFFER_DECLINED,
+     r"\bI (?:must |have to |would like to |have decided to )?respectfully decline "
+     r"(?:your|the|this) (?:offer|opportunity)\b"),
+    ("EVENT_SENT_DECLINED_CONSIDERATION", EventType.WITHDRAWN,
+     r"\bI (?:must |have to |would like to |have decided to )?(?:respectfully decline(?=\s*[.,;!])|"
+     r"(?:respectfully )?decline (?:your|the|this) (?:interview|invitation)\b)"),
+    ("EVENT_SENT_INTERVIEW_COMPLETED", EventType.INTERVIEW_COMPLETED,
+     r"\bI(?: have|'ve)?(?: just)? (?:finished|completed) (?:both of |all of )?my "
+     r"(?:[\w-]+ ){0,3}interviews?\b"),
+    ("EVENT_SENT_INTERVIEW_SCHEDULED", EventType.INTERVIEW_SCHEDULED,
+     r"(?:\bI(?: have|'ve) (?:scheduled|booked|confirmed) my (?:[\w-]+ ){0,3}(?:interviews?|power day|superday)\b|"
+     r"\baccept the scheduled interview\b|"
+     r"\bable to accommodate the updated interview schedule\b)"),
+    ("EVENT_SENT_INTERVIEW_AVAILABILITY", EventType.CANDIDATE_UPDATE,
+     r"\bmy availability for (?:the|my|our|an) (?:[\w-]+ ){0,3}interviews?\b"),
+    ("EVENT_SENT_STATUS_UPDATE", EventType.CANDIDATE_UPDATE,
+     r"(?:\bupdate (?:regarding|on|about) my application\b|"
+     r"\bissue I experienced while completing my (?:[\w-]+ ){0,3}interview\b|"
+     r"\bdiscuss my interview results\b)"),
 )
 _TERMINAL_ACTIONS = {
     EventType.REJECTED, EventType.APPLICATION_CLOSED, EventType.OFFER,
@@ -396,14 +434,18 @@ def _current_action(text: str, match: re.Match[str], event_type: EventType, sent
     } and _search(r"\b(?:previously|earlier|already|prior to|after|once|when|"
                   r"having|following|since)\b", before):
         return False
+    # Courteous phrasing around a stated decision is not a hypothetical.
+    stated = re.sub(r"(?i)\bwould like to (?=(?:respectfully |formally )?(?:withdraw|decline)\b)",
+                    "", before + " " + match.group())
     return not (sent and _search(
-        r"\b(?:would like|hope|considering|might|may|could)\b",
-        before + " " + match.group(),
+        r"\b(?:would like|hope|considering|might|may|could)\b", stated,
     ))
 
 
 def _affirmed_signals(prepared: PreparedEmail) -> list[EventSignal]:
-    text = prepared.body if prepared.sent else prepared.event_text
+    # Mail clients hard-wrap sent text; a line break there never ends a clause.
+    text = (re.sub(r"(?<!\n)\n(?!\n)", " ", prepared.body) if prepared.sent
+            else prepared.event_text)
     signals: list[EventSignal] = []
     for source, event_type, pattern in (_SENT_PATTERNS if prepared.sent else _EVENT_PATTERNS):
         for match in re.finditer(pattern, text, re.IGNORECASE):
@@ -461,6 +503,21 @@ def _conflicting_actions(signals: list[EventSignal]) -> bool:
 def event_signal(prepared: PreparedEmail) -> EventSignal | None:
     """Choose the strongest affirmed current action, never a hypothetical hit."""
     signals = _affirmed_signals(prepared)
+    receipt = not prepared.sent and _search(
+        r"\bapplication (?:received|confirmation)\b|\bcompleting your application\b|"
+        r"^complete your .{2,80} application\b", prepared.subject,
+    )
+    if receipt:
+        # Receipts outline the hiring process; those stages have not happened yet.
+        outcome = (EventType.OTHER_APPLICATION_EVENT
+                   if _search(r"^complete your", prepared.subject)
+                   else EventType.APPLICATION_RECEIVED)
+        signals = [
+            replace(signal, event_type=outcome)
+            if signal.event_type in {EventType.INTERVIEW_INVITED, EventType.FINAL_ROUND_INVITED}
+            else signal
+            for signal in signals
+        ]
     if _conflicting_actions(signals):
         return None
     return next(iter(signals), None)
@@ -492,9 +549,15 @@ def classify_prepared(email: EmailMessage, prepared: PreparedEmail) -> EmailClas
         return EmailClassification(message_id=email.message_id, email_type=EmailType.CALENDAR_EVENT,
                                    confidence=0.99, reason="Calendar update, not a new recruiting action",
                                    source="EXCLUSION_CALENDAR_UPDATE")
-    if prepared.sent and not signal:
+    if prepared.sent:
+        if signal:
+            return EmailClassification(message_id=email.message_id,
+                                       email_type=EmailType.APPLICATION_EVENT,
+                                       confidence=signal.confidence,
+                                       reason=f"Explicit candidate action: {signal.evidence}",
+                                       source=signal.source)
         return EmailClassification(message_id=email.message_id, email_type=EmailType.PERSONAL_EMAIL,
-                                   confidence=0.99, reason="Sent message is context only, not an explicit acceptance, decline, or withdrawal",
+                                   confidence=0.99, reason="Sent message states no recruiting decision or update",
                                    source="SENT_CONTEXT_ONLY")
     exclusions: tuple[tuple[EmailType, str], ...] = (
         (EmailType.UNRELATED, r"(?:verification|security|one[- ]time|authentication) (?:code|password)|verify (?:your )?(?:email|identity)|\bOTP\b"),
@@ -533,12 +596,20 @@ def _clean_company(value: str) -> str | None:
                      r"(?:is|are|has|was|were)\s+(?=\w))", value, maxsplit=1, flags=re.IGNORECASE)[0]
     value = re.sub(r"\s+(?:Hiring Team|Talent Acquisition|Recruiting(?: Team)?|"
                    r"Careers|Recruitment(?: Team)?)$", "", value, flags=re.IGNORECASE)
+    value = re.sub(r"\s+and its (?:subsidiaries|affiliates)$", "", value, flags=re.IGNORECASE)
+    value = re.sub(r"\s+\([A-Z&]{2,6}\)$", "", value)
     value = value.strip(" \t.,:!?\"'")
     return value[1:-1].strip() if value.startswith("(") and value.endswith(")") else value or None
 
 
 def _clean_role(value: str, recipient: str | None = None) -> str | None:
     """Strip labeled ID annotations, not the cycle, track, punctuation or title."""
+    value = re.sub(r"[\u200b-\u200f\u202f\ufeff]", "", value)
+    value = re.sub(r"^\s*(?:final )?confirmation\s*\|\s*", "", value, flags=re.IGNORECASE)
+    if recipient:
+        value = re.sub(r"\s+[-–—]\s*" + re.escape(recipient) + r"(?:\s+[A-Z][\w'-]+)?\s*$", "", value)
+    value = re.sub(r"\s*\((?:ID:\s*)?\d{5,}\)\s*(?:position|role)?\s*$", "", value, flags=re.IGNORECASE)
+    value = re.sub(r"^\s*(?:the\s+)?JR\d{4,}\s*[-–—]?\s*", "", value)
     value = re.sub(r"(?<=\w)[ \t]*\n[ \t]+(?=[A-Za-z-])", " ", value)
     value = re.sub(r"^(?:position|role) of\s+", "", value, flags=re.IGNORECASE)
     value = re.sub(r"^our\s+", "", value, flags=re.IGNORECASE)
@@ -557,6 +628,13 @@ def _clean_role(value: str, recipient: str | None = None) -> str | None:
                      r"role within|to (?:join|work))\b", value, maxsplit=1, flags=re.IGNORECASE)[0]
     value = re.sub(r"\s*(?:\(|[-–—|,]\s*|\s+)R-?\d{4,}\)?\s*$", "",
                    value, flags=re.IGNORECASE)
+    # Job numbers around a title ("position 445566 - Title", "Title - 445566")
+    # identify the posting; they are not part of its name.
+    value = re.sub(r"^\s*(?:the\s+)?(?:position\s+)?\d{5,}\s*[-–—]\s+", "", value,
+                   flags=re.IGNORECASE)
+    value = re.sub(r"(?:\s+[-–—]\s*|,\s*)\d{5,}\s*$|\s+\d{6,}\s*$", "", value)
+    value = re.split(r"\s+(?=We're\s)", value, maxsplit=1)[0]
+    value = re.sub(r"\s+opportunity\s*$", "", value)
     value = value.strip(" \t.,:!?\"'")
     value = re.sub(r"\s+(?:role|position|job)\s*$", "", value, flags=re.IGNORECASE)
     value = re.sub(r"^(?:the|a|an)\s+", "", value, flags=re.IGNORECASE)
@@ -596,11 +674,11 @@ def validate_employer(candidate: str, evidence: str | None, source: str | None,
     value = _clean_company(candidate)
     if not value or len(value) > 90 or len(value.split()) > 10 or _search(
         r"https?://|www\.|@|/|\b(?:application|assessment|interview|opportunities?|"
-        r"campus program|internships? program|workday profile|career (?:with|at)|interest in|"
+        r"campus program|associate program|internships?|workday profile|career (?:with|at)|interest in|"
         r"position|job|software engineer(?:ing)? intern)\b|"
         r"^(?:the )?(?:software|data|product|business|mechanical|electrical|"
         r"quantitative)\s+(?:engineer(?:ing)?|scientist|analyst|manager|designer|intern)\b|"
-        r"^(?:our|your|a|an|this|us|you|team|company|position|role|"
+        r"^(?:our|your|a|an|any|this|us|you|team|company|position|role|"
         r"unknown|recruiter|default|applying|applied|become|the (?:role|position|team))\b|"
         r"^(?:recent|new|latest)\s+(?:job|application|role|position)\b|"
         r"^the\s+[A-Z]$|"
@@ -608,7 +686,13 @@ def validate_employer(candidate: str, evidence: str | None, source: str | None,
         r"pursuing|received|submitted|withdrawn)\b", value
     ):
         return None
-    if provider_name(value) and not first_party_provider(value, prepared):
+    if source == "SENT_RECIPIENT":
+        return value
+    if source == "WORKDAY_LOCAL_BRAND":
+        local = (prepared.sender_email or "").partition("@")[0]
+        return value if canonical_company(local.title()) == value else None
+    if (provider_name(value) and source != "SENDER_DISPLAY_BRAND"
+            and not first_party_provider(value, prepared)):
         return None
     text = "\n".join((prepared.subject, prepared.body, prepared.sender_name or "",
                       prepared.sender_email or "", *prepared.links))
@@ -670,7 +754,7 @@ def validate_role(candidate: str, evidence: str | None, source: str | None,
         r"pursuing a career|campus program|for your application|"
         r"newsletter|to stay|look forward|is appreciated|are thrilled|"
         r"look forward to learning)\b|"
-        r"\bcareers?$", value
+        r"\bcareers?$|\bupdate$|^(?:additional|multiple)\s|^\d+$", value
     ) or value.casefold() in {
         "position", "role", "job", "internship", "recruiter", "n/a",
         "unknown", "not specified", "general opportunities", "swe default",
@@ -698,14 +782,14 @@ def _role_is_employer(role: str, employer: str) -> bool:
 def validate_requisition(candidate: str, evidence: str | None, source: str | None,
                          prepared: PreparedEmail) -> str | None:
     """Accept only a literal, labeled job identifier, never a guessed number."""
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{2,39}", candidate):
+    if not re.fullmatch(r"(?=[^\d]*\d)[A-Za-z0-9][A-Za-z0-9_-]{2,39}", candidate):
         return None
     if source == "THREAD_IDENTITY":
         return candidate
     label = r"\b(?:requisition(?:\s*(?:id|number|no\.?))?\b|" \
             r"req(?:uisition)?(?:\s*(?:id|number|no\.?))?(?:[.#]|\b)|" \
             r"job\s*(?:id|number|no\.?)|position of)\s*[:#.-]?\s*"
-    labeled = label + re.escape(candidate) + r"\b"
+    labeled = label + re.escape(candidate) + r"\b|\(ID:\s*" + re.escape(candidate) + r"\)"
     # Subject templates delimit the requisition as "Employer - <id> - Role";
     # the dash-delimited slot is the label, never a bare number in prose.
     labeled += r"|\b(?:applying to|application for|application status)\b" \
@@ -755,15 +839,136 @@ def first_party_provider(company: str, prepared: PreparedEmail) -> bool:
         return True
     aliases = (company, brand, "Ashby HQ") if brand == "Ashby" else (company, brand)
     return any(_search(
-        r"(?:applying to|application (?:to|at)|(?:join|joining) (?:the team at )?)\s+"
+        r"(?:applying (?:to|at)|application (?:to|at)|role of [^.!?\n]{3,80} at|"
+        r"(?:join|joining) (?:the team at )?)\s+"
         + re.escape(alias) + r"(?:\b|[!.])",
         prepared.body + "\n" + prepared.subject,
     ) for alias in aliases)
 
 
+#: Mail infrastructure whose domain never names the hiring employer.
+_MAILER_DOMAINS = frozenset(
+    {"gmail", "google", "oracle", "oraclecloud", "workflow", "criteriacorp", "glider", "indeed",
+     "linkedin", "panpowered", "brassring", "rippling", "invalidemail", "tal", "ns2cloud"}
+)
+_GENERIC_TEAMS = frozenset(
+    {"workday", "talent", "campus", "university", "early", "global", "us", "student programs",
+     "talent acquisition", "early careers", "campus recruiting"}
+)
+_SENDER_DISPLAY_PATTERNS = (
+    r"^(?:HackerRank for|MyWorkday|(?:Recruiting|Talent Acquisition) at|Careers)\s+(.+)$",
+    r"^(.+?)\s+@\s+icims$",
+    r"^(.+?)\s+via\s+(?:Codility|HackerRank|CodeSignal)$",
+    r"^\w+ Admin \((.+)\)$",
+    r"^(.+?)\s+(?:Workday Notifications?|HR(?: - Workday)?|Human Resources|People Team|"
+    r"Candidate Assessment|Assessments?|Submittals|Careers \[.+\]|Recruiting|Hiring Team)$",
+)
+
+
+def _domain_brand(address: str, text: str) -> str | None:
+    """Find the organization a corporate domain names, spelled as the message spells it."""
+    labels = address.rpartition("@")[2].casefold().split(".")
+    if len(labels) < 2 or labels[-2] in _MAILER_DOMAINS or _domain_value(
+        ".".join(labels), PROVIDER_DOMAINS
+    ):
+        return None
+    stem = re.sub(r"[^a-z0-9]", "", labels[-2])
+    keys = {stem, re.sub(r"(?:hq|hr|inc|careers|holdings|group|corp|jobs)$", "", stem)}
+    words = re.findall(r"[^\s|,;:!?()\[\]\"]+", text[:4000])
+    for index, first in enumerate(words):
+        if not first[0].isupper():
+            continue
+        for size in (1, 2, 3, 4):
+            phrase = " ".join(words[index:index + size]).rstrip(".")
+            phrase = re.sub(r"'s$", "", phrase)
+            if len(phrase) > 2 and re.sub(r"[^a-z0-9]", "", phrase.casefold()) in keys:
+                return phrase
+    return None
+
+
+def _sender_employers(prepared: PreparedEmail) -> list[tuple[str, float, str, str]]:
+    """Name the employer from the sender when no subject or body template did."""
+    found: list[tuple[str, float, str, str]] = []
+    name = (prepared.sender_name or "").strip()
+    address = prepared.sender_email or ""
+    for pattern in _SENDER_DISPLAY_PATTERNS:
+        match = _search(pattern, name)
+        if match and match.group(1).casefold() not in _GENERIC_TEAMS:
+            found.append((match.group(1), 0.84, "SENDER_DISPLAY_BRAND", name))
+            break
+    if name and _domain_value(prepared.sender_domain, PROVIDER_DOMAINS) in {
+        "iCIMS", "HireVue", "ModernHire",
+    } and _search(r"\+autoreply@|^interviews@|^noreply@mail\.modernhire", address) and not _search(
+        r"invitation|hirevue|submittals|@", name
+    ):
+        found.append((name, 0.83, "SENDER_DISPLAY_BRAND", name))
+    for pattern in (
+        r"^(?!action needed|reminder)(.{2,50}?) (?:invited you to take|invites you to|is inviting you to)\b",
+        r"^([A-Z][\w&' .-]{2,40}?):\s+thank you for your (?:job )?application\b",
+        r"^(?:action needed|reminder):\s*(.{2,40}?) is inviting you\b",
+        r"^assessment completed:\s*(.{2,40}?)\s+(?:20\d{2}\s+)?(?:coding )?assessment\b",
+        r"\bapplying at\s+(.{2,60}?)[!.]?$",
+        r"^thanks for your interest in\s+(.{2,40}?)[!.]",
+        r"\binterview with\s+(.{2,40}?)[!.]?$",
+        r"\baction requested:\s*(.{2,40}?) application\b",
+    ):
+        match = _search(pattern, prepared.subject.strip())
+        if match:
+            found.append((match.group(1), 0.82, "EMPLOYER_SUBJECT_INVITATION", match.group(0)))
+    brand = _domain_brand(address, "\n".join((prepared.subject, name, prepared.body)))
+    if brand:
+        found.append((brand, 0.80, "EMPLOYER_DOMAIN_MENTION", brand))
+    local = address.partition("@")[0]
+    known_local = canonical_company(local) != local
+    if prepared.sender_domain == "myworkday.com" and re.fullmatch(r"[A-Za-z]+", local) and (
+        known_local or len(local) >= 5
+    ) and (
+        local.casefold() not in {"workday", "globalhr", "noreply", "notifications"}
+    ):
+        found.append((canonical_company(local.title()), 0.76, "WORKDAY_LOCAL_BRAND", address))
+    return found
+
+
+def _sent_identity(prepared: PreparedEmail) -> Identity:
+    """Identify whom the candidate is writing to; the sender is never the employer."""
+    _, address = parseaddr(prepared.recipient)
+    body = re.sub(r"(?<!\n)\n(?!\n)", " ", prepared.body)
+    text = prepared.subject + "\n" + body
+    greeting = _search(
+        r"^\s*(?:hi|hello|dear)\s+(.{2,50}?)\s+(?:hiring|recruiting|campus recruiting|"
+        r"university programs|talent acquisition)\s+team\b", body,
+    )
+    employer = (
+        _domain_value(address.rpartition("@")[2].casefold(), EMPLOYER_DOMAINS)
+        or (greeting.group(1) if greeting else None)
+        or _domain_brand(address, text)
+    )
+    employer = validate_employer(employer, None, "SENT_RECIPIENT", prepared) if employer else None
+    role = None
+    match = _search(
+        r"\b(?:update regarding my application for|consideration for|offer for)\s+the\s+"
+        r"([^.!?\n]{3,120}?)(?=\s+(?:(?:role|position)\s+)?(?:at|in)\s+[A-Z]|[.!?\n]|$)", body,
+    )
+    if match:
+        role = validate_role(match.group(1), match.group(0), "SENT_APPLICATION_BODY",
+                             replace(prepared, body=body))
+    return Identity(
+        employer=canonical_company(employer) if employer else None,
+        employer_confidence=0.92 if employer else 0.0, raw_company=employer,
+        role=role, role_confidence=0.90 if role else 0.0,
+        employer_source="SENT_RECIPIENT" if employer else None,
+        employer_evidence=address if employer else None,
+        role_source="SENT_APPLICATION_BODY" if role else None,
+        role_evidence=match.group(0) if role and match else None,
+        evidence=(address,) if employer else (),
+    )
+
+
 def extract_identity(prepared: PreparedEmail) -> Identity:
     """Rank independently evidenced company, title and job ID candidates."""
-    employers: list[tuple[str, float, str, str]] = []
+    if prepared.sent:
+        return _sent_identity(prepared)
+    employers: list[tuple[str, float, str, str]] = _sender_employers(prepared)
     roles: list[tuple[str, float, str, str]] = []
     subject = prepared.subject.strip()
     body = prepared.body
@@ -838,7 +1043,8 @@ def extract_identity(prepared: PreparedEmail) -> Identity:
         for pattern in (
             r"\b(?:thank you for applying to|applying to|application (?:with|to|at))\s+([^!;\n]{2,110})",
             r"\bapplication for [^\n;!]{1,150}?\s+(?:at|with)\s+([^!;\n]{2,110})",
-            r"\byour\s+([A-Z][\w&.' -]{1,65}?)\s+application\b",
+            # "Application Developer" is a title, not the end of "your X application".
+            r"\byour\s+([A-Z][\w&.' -]{1,65}?)\s+application\b(?!\s+(?:developer|engineer|analyst))",
             r"\b(?:offer letter from|(?:pre-employment )?assessment with|on behalf of)\s+([^!;\n.]{2,110})",
         ):
             for match in re.finditer(pattern, text, re.IGNORECASE):
@@ -893,6 +1099,12 @@ def extract_identity(prepared: PreparedEmail) -> Identity:
             roles.append((match.group(2), 0.95, "ROLE_POSITION_ID_TEMPLATE",
                           match.group(0)))
             break
+    match = _search(
+        r"\b(?:your offer|interview stage|interview logistics|interview) for the (?:role of\s+)?"
+        r"([^.!?;\n]{3,120}?)(?=\s+(?:role|position)\b|\.(?:\s|$))", condensed,
+    )
+    if match:
+        roles.append((match.group(1), 0.90, "ROLE_STAGE_BODY", match.group(0)))
     for pattern in (
         r"\byour interest in the\s+([^!;\n]{3,150}?)\s+position\s+at\b",
         r"\bdiscuss the\s+((?:[^!?;\n]|\n[ \t]*){3,150}?)\s+role\s+further\b",
@@ -996,6 +1208,17 @@ def extract_identity(prepared: PreparedEmail) -> Identity:
     ):
         roles.append((match.group(1), 0.85, "ROLE_APPLICATION_BODY", match.group(0)))
 
+    match = _search(
+        r"\boffer awaiting your signature\s*[-–—]\s*[^\n]{2,60}?\s[-–—]\s*\d{5,}\s*[-–—]\s*(.+)$",
+        subject,
+    )
+    if match:
+        roles.append((match.group(1), 0.95, "ROLE_OFFER_SIGNATURE_SUBJECT", match.group(0)))
+    match = _search(
+        r"\bapplication received\s*[-–—]\s*(?:R-?\d{4,}\s+)?(.{3,140})$", subject,
+    )
+    if match:
+        roles.append((match.group(1), 0.93, "ROLE_RECEIPT_SUBJECT", match.group(0)))
     for text, confidence, source in (
         (subject, 0.92, "ROLE_SUBJECT_APPLICATION"),
         (body, 0.55, "ROLE_GENERIC_BODY"),
@@ -1004,7 +1227,7 @@ def extract_identity(prepared: PreparedEmail) -> Identity:
             r"\b(?:application for|applied for|applying for|consideration for|"
             r"offer you)\s+(?:the |a |an )?([^!;\n]{3,180})",
             r"\b(?:application|interview)\s*(?:update\s*)?[-:–—]\s*([^\n]+)",
-            r"\byour\s+([^.!;\n]{3,140}?)\s+application\b",
+            r"\byour\s+([^.!;\n]{3,140}?)\s+application\b(?!\s+(?:developer|engineer|analyst))",
         ):
             for match in re.finditer(pattern, text, re.IGNORECASE):
                 roles.append((match.group(1), confidence, source, match.group(0)))
@@ -1037,6 +1260,8 @@ def extract_identity(prepared: PreparedEmail) -> Identity:
     for raw, confidence, source, evidence in roles:
         candidate = validate_role(raw, evidence, source, prepared)
         if candidate and (not company or not _role_is_employer(candidate, company)):
+            if company and source == "ROLE_RECEIPT_SUBJECT":
+                candidate = re.sub(r"^" + re.escape(company) + r"\s+", "", candidate)
             role, role_confidence = candidate, confidence
             role_source, role_evidence = source, evidence
             break
@@ -1050,11 +1275,13 @@ def extract_identity(prepared: PreparedEmail) -> Identity:
     requisition = _search(
         r"\b(?:requisition(?:\s*(?:id|number|no\.?))?\b|"
         r"req(?:uisition)?(?:\s*(?:id|number|no\.?))?(?:[.#]|\b)|"
-        r"job\s*(?:id|number|no\.?))\s*[:#.-]?\s*([A-Z0-9][A-Z0-9_-]{2,39})\b", text,
+        r"job\s*(?:id|number|no\.?))\s*[:#.-]?\s*"
+        r"((?=[A-Z_-]*\d)[A-Z0-9][A-Z0-9_-]{2,39})\b", text,
     ) or _search(r"\b(R-\d{4,})\b", text) or _search(
         r"\b(?:applying to|application for|application status)\b"
         r"[^.!;\n]{0,60}?[-–—|]\s*(\d{3,})\s*[-–—|]", subject,
-    ) or _search(r"\((R\d{5,})\)\s+(?:role|position)\b", text)
+    ) or _search(r"\((R\d{5,})\)\s+(?:role|position)\b", text) or _search(
+        r"\(ID:\s*(\d{5,})\)", text)
     application = _search(
         r"\bapplication\s*(?:id|number|no\.)\s*[:#.-]?\s*([A-Z0-9][A-Z0-9_-]{2,39})\b", text,
     )

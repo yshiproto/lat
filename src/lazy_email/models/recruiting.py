@@ -54,6 +54,7 @@ class EventType(str, Enum):
     WITHDRAWN = "WITHDRAWN"
     APPLICATION_CLOSED = "APPLICATION_CLOSED"
     FOLLOW_UP = "FOLLOW_UP"
+    CANDIDATE_UPDATE = "CANDIDATE_UPDATE"
     OTHER_APPLICATION_EVENT = "OTHER_APPLICATION_EVENT"
 
 
@@ -94,6 +95,28 @@ COMPANY_ALIASES: dict[str, str] = {
     "cvshealth": "CVS Health",
     "activision": "Activision Blizzard King",
     "amex": "American Express",
+    "thebose": "Bose",
+    "thewikimediafoundation": "Wikimedia Foundation",
+    "charlesschwabcorporation": "Charles Schwab",
+    "chicagotradingcompanyctc": "Chicago Trading Company",
+    "ctccampus": "Chicago Trading Company",
+    "ctc": "Chicago Trading Company",
+    "riotgames": "Riot Games",
+    "ngc": "Northrop Grumman",
+    "att": "AT&T",
+    "rivianautomotive": "Rivian",
+    "goldmansachs": "Goldman Sachs",
+    "pncbank": "PNC",
+    "truistbank": "Truist",
+    "snap": "Snap",
+    "tmobile": "T-Mobile",
+    "sbdinc": "Stanley Black & Decker",
+    "tdwilliamson": "T.D. Williamson",
+    "freddiemac": "Freddie Mac",
+    "sonyglobal": "Sony",
+    "medtronic": "Medtronic",
+    "nike": "Nike",
+    "hersheys": "The Hershey Company",
 }
 _LEGAL_SUFFIX = re.compile(
     r"(?:,?\s+)(?:incorporated|corporation|limited|inc|llc|ltd|corp|gmbh|plc)\.?$",
@@ -131,6 +154,7 @@ def normalized_role(name: str) -> str:
     normalized = normalized.replace("c++", " cpp ").replace("c#", " csharp ")
     normalized = re.sub(r"\bswe\b", "software engineer", normalized)
     normalized = re.sub(r"\bsde\b", "software development engineer", normalized)
+    normalized = re.sub(r"\bdev engineer\b", "development engineer", normalized)
     normalized = re.sub(r"\bsoftware engineering\b", "software engineer", normalized)
     normalized = re.sub(r"\binternship\b", "intern", normalized)
     normalized = normalized.replace("&", " and ")

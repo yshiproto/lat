@@ -612,7 +612,7 @@ class TestProcessEmailsProgressBehavior:
         state_manager = MagicMock()
         store = self._store()
         try:
-            process_emails(
+            synced = process_emails(
                 gmail_client=gmail_client,
                 extractor=extractor,
                 sheets_client=sheets_client,
@@ -625,6 +625,7 @@ class TestProcessEmailsProgressBehavior:
                 reporter=ProgressReporter.legacy(),
             )
 
+            assert synced is False
             captured = capsys.readouterr()
             assert "the next run will retry the projection" in captured.out
             assert len(store.events()) == 1

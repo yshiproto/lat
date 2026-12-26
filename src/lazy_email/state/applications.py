@@ -40,6 +40,13 @@ ROLE_MATCH_WINDOW = timedelta(days=180)
 CYCLE_WINDOW = timedelta(days=270)
 IDENTIFIED_CYCLE_WINDOW = timedelta(days=366)
 NEW_CYCLE_AFTER_TERMINAL = timedelta(days=30)
+#: Messages about an application already in progress; they often omit its title.
+STAGE_EVENTS = frozenset(
+    {EventType.INTERVIEW_INVITED, EventType.INTERVIEW_SCHEDULED, EventType.INTERVIEW_COMPLETED,
+     EventType.FINAL_ROUND_INVITED, EventType.FINAL_ROUND_COMPLETED, EventType.OFFER,
+     EventType.OFFER_ACCEPTED, EventType.OFFER_DECLINED, EventType.WITHDRAWN,
+     EventType.CANDIDATE_UPDATE}
+)
 SUBMISSION_EVENTS = frozenset(
     {EventType.APPLICATION_SUBMITTED, EventType.APPLICATION_RECEIVED}
 )
@@ -356,6 +363,9 @@ class ApplicationStore:
             raise ValueError("Classification message_id does not match source email")
         decision = validate_extracted_fields(email, decision)
         event = self._validate_event(email, decision)
+        if event is None and "SENT" in email.labels:
+            # Personal correspondence is read once and never kept.
+            email = email.model_copy(update={"subject": "", "content": "", "recipient": ""})
         with self._lock:
             previous_audit = self._match_audit
             self._connection.execute("BEGIN IMMEDIATE")
@@ -550,7 +560,15 @@ class ApplicationStore:
             reviews[event.message_id] = _Review("Conflicting application identity evidence", conflicts)
             return
         if scored:
+            exact = [entry for entry in scored
+                     if _role_relation(event.role, entry[1].identity("role")) == "exact"]
+            if len(exact) == 1 and exact[0][0] == scored[0][0]:
+                scored = exact
             if len(scored) > 1 and scored[0][0] - scored[1][0] < MATCH_MARGIN:
+                furthest = cls._furthest_along([group for _, group, _ in scored], event)
+                if furthest is not None:
+                    cls._join(event, furthest, "furthest_stage", matched)
+                    return
                 reviews[event.message_id] = _Review(
                     "Ambiguous application match", [group for _, group, _ in scored]
                 )
@@ -563,10 +581,26 @@ class ApplicationStore:
                          event.message_id, group.application_id, source_override or source, score)
             return
         sole_candidate = bool(candidates) and len(candidates) == len(plausible) == 1
+        furthest = cls._furthest_along(plausible, event)
+        if furthest is not None and (event.employer and (
+            not _has_identity(event) or event.event_type in STAGE_EVENTS
+        )):
+            cls._join(event, furthest, "furthest_stage", matched)
+            return
+        if event.event_type is EventType.CANDIDATE_UPDATE and sole_candidate:
+            cls._join(event, plausible[0], "sole_employer", matched)
+            return
         if not allow_create or (event.event_type in {
-            EventType.FOLLOW_UP, EventType.OTHER_APPLICATION_EVENT
+            EventType.FOLLOW_UP, EventType.OTHER_APPLICATION_EVENT, EventType.CANDIDATE_UPDATE,
         } and not (sole_candidate and not _has_identity(event))):
             reviews[event.message_id] = _Review("No sufficiently evidenced application match", candidates)
+            return
+        if (not _has_identity(event) and sole_candidate and event.event_type in SUBMISSION_EVENTS
+                and all(source.event_type not in SUBMISSION_EVENTS
+                        and source.received_at >= event.received_at
+                        for source in plausible[0].events)):
+            # An untitled receipt followed only by later stages is their missing start.
+            cls._join(event, plausible[0], "sole_employer", matched)
             return
         if not _has_identity(event) and candidates:
             # A status without a role or identifier can join a sole employer
@@ -577,13 +611,7 @@ class ApplicationStore:
             if (event.event_type not in SUBMISSION_EVENTS and sole_candidate
                     and min(source.received_at for source in plausible[0].events)
                     <= event.received_at):
-                group = plausible[0]
-                group.events.append(event)
-                group.match_confidences.append(SOLE_EMPLOYER_AUDIT_CONFIDENCE)
-                matched[event.message_id] = (group, "sole_employer",
-                                             SOLE_EMPLOYER_AUDIT_CONFIDENCE)
-                logger.debug("[MATCH] message=%s application=%s source=sole_employer",
-                             event.message_id, group.application_id)
+                cls._join(event, plausible[0], "sole_employer", matched)
                 return
             reviews[event.message_id] = _Review("Employer alone cannot identify an application", candidates)
             return
@@ -600,6 +628,53 @@ class ApplicationStore:
         groups.append(group)
         by_company.setdefault(_company_key(group.company), []).append(group)
         logger.debug("[MATCH] created application=%s message=%s", group.application_id, event.message_id)
+
+    @staticmethod
+    def _join(event: RecruitingEvent, group: _Group, source: str,
+              matched: dict[str, tuple[_Group, str, float]]) -> None:
+        """Attach an event on circumstantial evidence, at the audit-only confidence."""
+        group.events.append(event)
+        group.match_confidences.append(SOLE_EMPLOYER_AUDIT_CONFIDENCE)
+        matched[event.message_id] = (group, source, SOLE_EMPLOYER_AUDIT_CONFIDENCE)
+        logger.debug("[MATCH] message=%s application=%s source=%s",
+                     event.message_id, group.application_id, source)
+
+    @staticmethod
+    def _next_status(status: ApplicationStatus, event: RecruitingEvent) -> ApplicationStatus:
+        """Advance a status by one event; reminders never move it backwards."""
+        incoming = EVENT_STATUS.get(event.event_type, ApplicationStatus.UNKNOWN)
+        if status in TERMINAL_STATUSES:
+            # An employer that still extends an offer has reopened the application.
+            reopened = incoming is ApplicationStatus.OFFER and status not in {
+                ApplicationStatus.ACCEPTED, ApplicationStatus.DECLINED,
+            }
+            return incoming if reopened else status
+        if incoming in TERMINAL_STATUSES or STATUS_RANK[incoming] > STATUS_RANK[status]:
+            return incoming
+        return status
+
+    @classmethod
+    def _furthest_along(cls, groups: list[_Group], event: RecruitingEvent) -> _Group | None:
+        """Pick the one open application an interview or offer message can be about.
+
+        Such messages often omit the exact title. They concern an application that
+        has already progressed, so a unique leader past submission identifies it;
+        a tie stays ambiguous.
+        """
+        if event.event_type not in STAGE_EVENTS:
+            return None
+        ranked: list[tuple[int, _Group]] = []
+        for group in groups:
+            status = ApplicationStatus.UNKNOWN
+            for source in sorted(group.events, key=_event_key):
+                if source.received_at <= event.received_at:
+                    status = cls._next_status(status, source)
+            if status not in TERMINAL_STATUSES:
+                ranked.append((STATUS_RANK[status], group))
+        best = max((rank for rank, _ in ranked), default=0)
+        leaders = [group for rank, group in ranked if rank == best]
+        submitted = STATUS_RANK[ApplicationStatus.SUBMITTED]
+        return leaders[0] if best > submitted and len(leaders) == 1 else None
 
     @staticmethod
     def _distinct_identifiers(event: RecruitingEvent, group: _Group) -> bool:
@@ -678,13 +753,13 @@ class ApplicationStore:
             if event.event_type in SUBMISSION_EVENTS and applied is None:
                 applied = event.received_at
             incoming = EVENT_STATUS.get(event.event_type, ApplicationStatus.UNKNOWN)
-            if status in TERMINAL_STATUSES:
-                if incoming in TERMINAL_STATUSES and incoming != status:
-                    reviews[event.message_id] = _Review("Conflicting terminal application outcomes", [group])
-                continue
-            if incoming in TERMINAL_STATUSES or STATUS_RANK.get(incoming, 0) > STATUS_RANK.get(status, 0):
-                logger.debug("[STATE] application=%s %s -> %s", group.application_id, status.value, incoming.value)
-                status = incoming
+            advanced = ApplicationStore._next_status(status, event)
+            if (status in TERMINAL_STATUSES and incoming in TERMINAL_STATUSES
+                    and incoming != status):
+                reviews[event.message_id] = _Review("Conflicting terminal application outcomes", [group])
+            if advanced != status:
+                logger.debug("[STATE] application=%s %s -> %s", group.application_id, status.value, advanced.value)
+                status = advanced
         confidence = min(
             min(classifications[event.message_id], event.employer_confidence, event.event_confidence)
             for event in events

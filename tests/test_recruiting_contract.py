@@ -803,7 +803,7 @@ def test_offline_rebuild_and_benchmark_refuse_overwrite(tmp_path: Path) -> None:
     assert evaluation_main(["benchmark", "--input", str(FIXTURE), "--output", str(report_path), "--rules-only"]) == 0
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["dataset"]["sha256"] == manifest["dataset"]["sha256"]
-    assert report["metrics"]["relevance_recall"]["denominator"] == 21
+    assert report["metrics"]["relevance_recall"]["denominator"] == 22
 
 
 
@@ -1135,3 +1135,139 @@ def test_interview_results_follow_up_joins_named_program(store: ApplicationStore
     siblings = [app for app in store.applications()
                 if "cyber-rejection" in set(app.source_message_ids)]
     assert len(siblings) == 1 and siblings[0].application_id != attached.application_id
+
+
+def test_offer_signature_email_joins_the_existing_application(store: ApplicationStore) -> None:
+    """A signing request belongs to its employer, and job numbers never split a role."""
+    sender = "Acme Talent Acquisition <talent@acme.example>"
+    emails = [
+        _email("applied", 0, thread="a", sender=sender,
+               subject="Your Acme Application for the position 445566 - Intern Application Developer",
+               content="Thank you for applying to Acme."),
+        _email("offer", 9, thread="b", sender=sender,
+               subject="Congratulations! Acme Offer Awaiting your Signature - Sam Lee - 445566 - "
+                       "Intern Application Developer",
+               content="Your offer letter and next steps are available through the link below."),
+    ]
+    extractor = JobApplicationExtractor(rules_only=True)
+    for email in emails:
+        store.ingest(email, extractor.extract_from_email(email, store.context(email.thread_id)))
+
+    (application,) = store.applications()
+    assert application.company == "Acme"
+    assert application.role == "Intern Application Developer"
+    assert application.current_status == ApplicationStatus.OFFER
+
+
+def test_requisition_prose_is_not_an_identifier() -> None:
+    """"requisition you applied to" must not yield the ID "you"."""
+    email = _email("prose", subject="Thank you for applying to Acme",
+                   content="Thank you for applying. Track the requisition you applied to online.")
+    decision = JobApplicationExtractor(rules_only=True).extract_from_email(email)
+    assert decision.event is not None
+    assert decision.event.requisition_id is None
+
+
+def _ingest_all(store: ApplicationStore, *emails: EmailMessage) -> None:
+    extractor = JobApplicationExtractor(rules_only=True)
+    for email in emails:
+        store.ingest(email, extractor.extract_from_email(email, store.context(email.thread_id)))
+
+
+def _sent(message_id: str, day: int, content: str, **fields: Any) -> EmailMessage:
+    """Mail the candidate wrote, in a new thread to a recruiter at Acme."""
+    return _email(message_id, day, thread=fields.pop("thread", message_id), labels=["SENT"],
+                  sender="Sam Lee <sam@candidate.example>", subject=fields.pop("subject", "Hello"),
+                  recipient="Pat Doe <pat@acme.example>", content=content, **fields)
+
+
+_RECEIPT = {"subject": "Thank you for applying to Acme",
+            "content": "We received your application for the Software Engineer Intern role at Acme."}
+_INTERVIEW = {"subject": "Interview with Acme",
+              "content": "We would like to invite you to interview for the Software Engineer Intern role."}
+
+
+@pytest.mark.parametrize(("text", "status"), [
+    ("Hi Pat,\n\nI have officially accepted the offer from Acme.", ApplicationStatus.ACCEPTED),
+    ("Hi Pat,\n\nThank you for the offer from Acme. I must\nrespectfully decline this opportunity.",
+     ApplicationStatus.DECLINED),
+    ("Hi Pat,\n\nAs I accepted an offer elsewhere, I would like to respectfully\nwithdraw from the "
+     "Acme interview on Monday.", ApplicationStatus.WITHDRAWN),
+    ("Hi Pat,\n\nI hope to accept the offer from Acme, but might need more time.",
+     ApplicationStatus.INTERVIEW),
+])
+def test_sent_decisions_set_the_status(
+    store: ApplicationStore, text: str, status: ApplicationStatus,
+) -> None:
+    """Real decision emails are hard-wrapped, start new threads, and name no title."""
+    _ingest_all(store, _email("receipt", 0, thread="r", **_RECEIPT),
+                _email("invite", 5, thread="i", **_INTERVIEW), _sent("decision", 9, text))
+
+    (application,) = store.applications()
+    assert application.current_status == status
+
+
+def test_offer_after_withdrawal_reopens_and_can_be_declined(store: ApplicationStore) -> None:
+    """The candidate's latest decision wins when an employer comes back with an offer."""
+    offer = {"subject": "Your Acme offer", "content":
+             "Congratulations again on your offer for the Software Engineer Intern role at Acme."}
+    _ingest_all(
+        store, _email("receipt", 0, thread="r", **_RECEIPT),
+        _email("other", 1, thread="o", subject="Thank you for applying to Acme",
+               content="We received your application for the Data Analyst Intern role at Acme."),
+        _email("invite", 5, thread="i", **_INTERVIEW),
+        _sent("withdraw", 6, "Hi Pat,\n\nThanks for the Acme update, but I respectfully decline."),
+        _email("offer", 8, thread="f", **offer),
+        _sent("decline", 9, "Hi Pat,\n\nI must respectfully decline this opportunity at Acme."),
+    )
+
+    statuses = {app.role: app.current_status for app in store.applications()}
+    assert statuses == {"Software Engineer Intern": ApplicationStatus.DECLINED,
+                        "Data Analyst Intern": ApplicationStatus.SUBMITTED}
+
+
+def test_untitled_receipt_starts_the_application_it_precedes(store: ApplicationStore) -> None:
+    """A receipt without a title supplies the applied date of its later interview."""
+    receipt = _email("receipt", 0, thread="r", subject="Thank you for applying to Acme",
+                     content="Thank you for applying to Acme.")
+    _ingest_all(store, receipt, _email("invite", 5, thread="i", **_INTERVIEW))
+
+    (application,) = store.applications()
+    assert application.date_applied == receipt.received_at
+    assert application.current_status == ApplicationStatus.INTERVIEW
+
+
+def test_unrelated_sent_mail_is_not_retained(tmp_path: Path) -> None:
+    """Personal mail is marked processed without keeping its text on disk."""
+    path = tmp_path / "store.sqlite"
+    state = ApplicationStore(path)
+    _ingest_all(state, _sent("personal", 0, "Dinner at eight, private-detail", subject="private-subject"))
+    assert state.is_processed("personal")
+    assert state.applications() == []
+    state.close()
+    assert b"private-" not in path.read_bytes()
+
+
+def test_receipt_describing_later_stages_stays_submitted(store: ApplicationStore) -> None:
+    """A receipt that outlines the interview process is not an interview."""
+    _ingest_all(store, _email(
+        "outline", subject="Acme - Application Received", sender="Acme Recruiting <jobs@acme.example>",
+        content="We received your application for the Software Engineer Intern position. Selected "
+                "candidates get an invitation from Acme for the final round.",
+    ))
+    (application,) = store.applications()
+    assert application.current_status == ApplicationStatus.SUBMITTED
+
+
+@pytest.mark.parametrize(("sender", "subject", "company"), [
+    ("no-reply@acmehq.example", "Thanks for applying, Sam!", "Acme"),
+    ("HackerRank for Acme <support@hackerrankforwork.com>", "Thanks for applying!", "Acme"),
+    ("CodeSignal <no-reply@codesignal.com>", "Assessment completed: Acme Coding Assessment", "Acme"),
+])
+def test_employer_is_named_from_the_sender(sender: str, subject: str, company: str) -> None:
+    """Receipts that never state the employer in a template still identify it."""
+    email = _email("brand", sender=sender, subject=subject,
+                   content="Thank you for applying. You have completed your assessment. The Acme team")
+    decision = JobApplicationExtractor(rules_only=True).extract_from_email(email)
+    assert decision.event is not None
+    assert decision.event.employer == company

@@ -50,6 +50,7 @@ class EmailMessage(BaseModel):
     received_at: datetime | None = Field(default=None, description="Immutable Gmail internalDate")
     thread_id: str | None = None
     labels: tuple[str, ...] = ()
+    recipient: str = Field(default="", description="To header; identifies employers in sent mail")
 
     @model_validator(mode="after")
     def normalize_timestamp(self) -> "EmailMessage":

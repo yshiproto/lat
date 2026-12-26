@@ -545,7 +545,7 @@ def process_emails(
     max_emails: int | None,
     dry_run: bool = False,
     reporter: ProgressReporter | None = None,
-) -> None:
+) -> bool:
     """Fetch emails, extract decisions, ingest them, and sync the tracker.
 
     The SQLite store is the source of truth; the spreadsheet is a projection
@@ -562,6 +562,9 @@ def process_emails(
         max_emails: Maximum emails to process.
         dry_run: If True, preview only and persist nothing.
         reporter: Progress reporter controlling modern vs legacy output.
+
+    Returns:
+        False when fetching or syncing failed and the spreadsheet is out of date.
     """
     reporter = reporter or ProgressReporter.legacy()
     use_legacy_output = reporter.uses_legacy_output or dry_run
@@ -590,10 +593,12 @@ def process_emails(
                     until_date=until_date,
                     max_results=max_emails,
                 )
-        print(f"  Found {len(emails)} emails in primary inbox")
+        # Replies need the conversation they answer to be ingested first.
+        emails.sort(key=lambda email: (email.received_at, email.message_id))
+        print(f"  Found {len(emails)} emails in Primary, Updates, and Sent")
     except GmailClientError as e:
         print(f"  ✗ Failed to fetch emails: {e}")
-        return
+        return False
 
     if not emails:
         print("  No emails to process.")
@@ -695,10 +700,11 @@ def process_emails(
         if reviews:
             print(f"  {len(reviews)} email(s) flagged for review")
         print("  (No data was written to Google Sheets)")
-        return
+        return True
 
     # Sync the projection. A failed sync never rolls back ingested events;
     # the next run re-projects the same state without duplicating rows.
+    synced = True
     if sheets_client is not None:
         try:
             if use_legacy_output:
@@ -717,12 +723,14 @@ def process_emails(
                     "local store; left untouched for review"
                 )
         except SheetsClientError as e:
+            synced = False
             print(f"  ✗ Failed to sync tracker: {e}")
             print("    Events are persisted; the next run will retry the projection.")
 
     # Final save (skip in dry-run so the same emails can be re-processed)
     if not dry_run:
         state_manager.save()
+    return synced
 
 
 def _handle_login_command(args: list[str]) -> int:
@@ -869,7 +877,7 @@ def main() -> int:
 
     # Process emails
     try:
-        process_emails(
+        synced = process_emails(
             gmail_client=gmail_client,
             extractor=extractor,
             sheets_client=sheets_client,
@@ -889,6 +897,10 @@ def main() -> int:
     finally:
         if store is not None:
             store.close()
+
+    if not synced:
+        print("\n✗ The spreadsheet was NOT updated. See the error above.")
+        return 1
 
     # Print summary
     print("\n" + "=" * 60)

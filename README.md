@@ -6,11 +6,12 @@ A lightweight Python CLI tool that automatically extracts job application data f
 
 ## Features
 
-- **Gmail Integration**: Reads emails from your primary inbox
+- **Gmail Integration**: Reads the Primary and Updates categories, plus your sent mail
 - **Local LLM Processing**: Uses Qwen 2.5 3B (via Ollama) or whichever local llm you desire to extract company, role, and status
-- **Google Sheets Output**: Automatically populates a specific job tracking spreadsheet (template coming soon)
+- **Google Sheets Output**: Builds a styled tracker tab plus a Dashboard tab with totals, charts, and recent activity
 - **Smart Deduplication**: Multiple emails about the same job (company + role) are merged into one row
 - **Automatic Status Updates**: When you receive an OA or interview invite, existing applications are automatically updated
+- **Your Replies Count**: Accepting or declining an offer, withdrawing, or confirming an interview by email updates the application. Other sent mail is read once and its text is not stored
 - **Fuzzy Matching**: Handles variations like "Google" vs "Google LLC", "SWE" vs "Software Engineer Intern"
 - **Stop/Resume**: Gracefully handle interruptions and resume processing
 - **Rate Limiting**: Respects API quotas with exponential backoff so we don't get a $10,000 bill from google cloud
@@ -19,15 +20,25 @@ A lightweight Python CLI tool that automatically extracts job application data f
 
 ## Spreadsheet Structure
 
-The tool writes to a Google Sheet with the following columns (template coming soon):
+The tool creates and styles two tabs; no template needed.
+
+**Dashboard**: totals, reply rate, status and monthly charts, applications in play, and recent activity. It is redrawn whenever the data changes, so don't keep notes there.
+
+**Applications**: one row per application, with filters, color-coded statuses, and real dates.
 
 | Column | Description |
 |--------|-------------|
-| Company Name | Extracted employer name |
-| Application Status | Dropdown: "Submitted Application - Pending Response", "Rejected", "Interview", "OA Invite", "N/A" |
-| Role | Extracted job title |
-| Date Submitted | Email received date (YYYY-MM-DD) |
-| Link to Job Email | Direct Gmail link |
+| Company, Role, Location | Extracted from the emails; blank when unknown |
+| Date Applied | When you applied |
+| Current Status | Submitted, Assessment, Recruiter screen, Interview, Final round, Offer, Rejected, ... |
+| Last Updated, Latest Event | Most recent activity |
+| Requisition ID | Employer's job number, when an email mentions one |
+| Confidence / Review Flag | Extraction confidence; "Needs review" when it should be checked |
+| Most Recent Email, Original Application Email | Links to Gmail |
+
+The Application ID and Source / Notes columns are hidden: the tool uses them to match rows. Location and Requisition ID are hidden while no application has one.
+
+Columns A–M belong to the tool, and a row's edits and formatting there are replaced when that application changes. Put your own notes in column N onward.
 
 ## Prerequisites
 

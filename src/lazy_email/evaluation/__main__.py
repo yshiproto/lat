@@ -43,7 +43,7 @@ def _parser() -> argparse.ArgumentParser:
     """Build a command interface that never defaults to a production state path."""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    export = commands.add_parser("export", help="Read Gmail primary-category history into local JSONL")
+    export = commands.add_parser("export", help="Read Gmail history (Primary, Updates, Sent) into local JSONL")
     export.add_argument("--output", type=Path, required=True)
     export.add_argument("--since", type=_date_argument)
     export.add_argument("--until", type=_date_argument)
@@ -112,7 +112,7 @@ def _ensure_new(path: Path) -> None:
 
 
 def _export(args: argparse.Namespace) -> dict[str, Any]:
-    """Fetch through the existing Gmail client with primary-category scope parity."""
+    """Fetch through the existing Gmail client with the same scope as normal runs."""
     _ensure_new(args.output)
     if args.since and args.until and args.since >= args.until:
         raise ValueError("--since must be earlier than exclusive --until")
@@ -133,7 +133,7 @@ def _export(args: argparse.Namespace) -> dict[str, Any]:
     write_jsonl(args.output, rows)
     return {
         "output": str(args.output.resolve()), "emails": len(rows),
-        "scope": "category:primary (existing GmailClient query behavior)",
+        "scope": "Primary, Updates, and Sent (existing GmailClient query behavior)",
         "since": args.since, "until_exclusive": args.until,
         "max_results": args.max_results, "gmail_mutated": False, "spreadsheet_mutated": False,
         "labeling": "Set is_application_event to true/false; label true_company, true_role, "

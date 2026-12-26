@@ -183,13 +183,13 @@ class TestGmailClient:
         """Test building query for primary inbox only."""
         client = GmailClient(service=Mock())
         query = client._build_query()
-        assert query == "category:primary"
+        assert query == "{category:primary category:updates in:sent}"
 
     def test_build_query_with_since_date(self) -> None:
         """Test building query with since date filter."""
         client = GmailClient(service=Mock())
         query = client._build_query(since_date="2025-12-01")
-        assert query == "category:primary after:2025/12/01"
+        assert query == "{category:primary category:updates in:sent} after:2025/12/01"
 
     def test_parse_message_to_email(
         self, sample_gmail_message: dict[str, Any], mock_gmail_service: Mock
